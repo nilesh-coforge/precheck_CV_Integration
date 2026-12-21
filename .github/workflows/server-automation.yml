@@ -1,0 +1,70 @@
+name: Windows Server Automation
+ 
+on:
+  workflow_dispatch:
+    inputs:
+      server:
+        description: "Target Windows Server"
+        required: true
+        type: string
+ 
+      action:
+        description: "Select Automation Action"
+        required: true
+        type: choice
+        options:
+          - HealthCheck
+          - CheckServices
+          - Precheck
+ 
+jobs:
+  automation:
+    runs-on: [self-hosted, Windows, X64]
+ 
+    permissions:
+      contents: read
+ 
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+ 
+      - name: Execute Automation
+        shell: powershell
+        env:
+          TARGET_SERVER: ${{ inputs.server }}
+          SERVER_ACTION: ${{ inputs.action }}
+        run: |
+          $ErrorActionPreference = "Stop"
+ 
+          $server = $env:TARGET_SERVER
+          $action = $env:SERVER_ACTION
+ 
+          $allowedServers = @("TEST-VM_WIN2019_COFOR_POC")
+ 
+          if ($server -notin $allowedServers) {
+              throw "Server not authorized"
+          }
+ 
+          Invoke-Command -ComputerName $server -ScriptBlock {
+              param($SelectedAction)
+ 
+              switch ($SelectedAction) {
+ 
+                  "HealthCheck" {
+                      Get-CimInstance Win32_OperatingSystem |
+                      Select-Object CSName, LastBootUpTime,
+                                    FreePhysicalMemory
+                  }
+ 
+                  "CheckServices" {
+                      Get-Service |
+                      Select-Object Name, Status
+                  }
+ 
+                  "Precheck" {
+                      Write-Output "Precheck integration pending"
+                  }
+ 
+              }
+          } -ArgumentList $action
+ 
