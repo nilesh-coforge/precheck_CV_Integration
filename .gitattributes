@@ -1,0 +1,11 @@
+* text=auto
+*.ps1  text eol=crlf
+*.psd1 text eol=crlf
+*.psm1 text eol=crlf
+*.xml  text eol=crlf
+*.md   text eol=crlf
+*.json text eol=crlf
+*.csv  text eol=crlf
+# Linux guest scripts MUST stay LF or bash fails in the guest
+*.sh   text eol=lf
+*.yml  text eol=lf

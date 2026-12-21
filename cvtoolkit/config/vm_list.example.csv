@@ -1,0 +1,2 @@
+VMName,OS,ClientName,ClientHostName,RouteNetwork,RouteMask,RouteGateway,GuestCredProfile,Enabled
+EXAMPLE-VM01,Windows,,,192.0.2.10,255.255.255.255,198.51.100.1,win_local,Yes

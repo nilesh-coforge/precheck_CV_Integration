@@ -1,0 +1,48 @@
+{
+  "_comment": "Commvault (CV) agent deployment settings - v2 (vCenter-only transport). Confirm CHANGE_ME values with the backup team.",
+
+  "vCenterServers": [ "vcenter01.example.local" ],
+
+  "Proxy": { "Name": "cvproxy01", "IP": "192.0.2.10", "Port": 8452 },
+
+  "DefaultRoute": { "Network": "192.0.2.10", "Mask": "255.255.255.255", "Gateway": "198.51.100.1" },
+  "_DefaultRoute_help": "Used by the launcher for every VM whose RouteNetwork/RouteMask/RouteGateway are blank in vm_list.csv. A value in vm_list.csv overrides it for that VM.",
+
+  "CommServe": { "ClientName": "CHANGE_ME_CommServe_ClientName", "HostName": "CHANGE_ME_CommServe_HostName" },
+
+  "ClientGroup":   "CHANGE_ME_ClientGroup",
+  "StoragePolicy": "CHANGE_ME_StoragePolicy",
+
+  "RegistrationMode": "AnswerFile",
+  "_RegistrationMode_help": "AnswerFile = install.xml carries CommServe/proxy/group. SIMCallWrapper = explicit registration per VM using 'cvregister' credential.",
+
+  "AddHostsEntry": true,
+  "AddStaticRoute": true,
+  "ForceReinstall": false,
+  "CleanupStaging": true,
+  "MinFreeSpaceMB": 2048,
+
+  "Windows": {
+    "PackageUNC": "\\\\cvproxy01\\CV_Packages\\Commvault_V11_SP42_FSWin\\WinX64",
+    "AnswerFile": "packages\\windows\\install.xml",
+    "GuestToolkitDir": "C:\\CVToolkit",
+    "GuestStagingDir": "C:\\CVInstall",
+    "PowerShellPath": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"
+  },
+
+  "Linux": {
+    "PackageSource": "CIFS",
+    "_PackageSource_help": "CIFS = guest mounts CifsShare (needs cifs-utils). URL = guest downloads PackageURL with curl/wget. Staged = tar.gz already placed in GuestStagingDir.",
+    "CifsShare": "//cvproxy01/CV_Packages/Commvault_V11_SP42_LinuxFS",
+    "PackageURL": "",
+    "AnswerFile": "packages\\linux\\install.xml",
+    "ExtraInstallArgs": "",
+    "GuestToolkitDir": "/tmp/cvtoolkit",
+    "GuestStagingDir": "/opt/cvinstall_stage",
+    "UseSudo": false
+  },
+
+  "Report": { "Brand": "YourCompany", "Title": "Commvault Agent Deployment Report", "PreparedBy": "Your Name" },
+
+  "GuestCommandTimeoutSeconds": 3600
+}
