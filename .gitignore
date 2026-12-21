@@ -1,0 +1,41 @@
+# ---- Real configuration (environment data) - never commit; copy from *.example.* ----
+cvtoolkit/config/settings.json
+cvtoolkit/config/vm_list.csv
+cvtoolkit/config/*.local.*
+cvtoolkit/packages/windows/install.xml
+cvtoolkit/packages/linux/install.xml
+cvtoolkit/guest/windows/install.xml
+vmlist.csv
+*.vmlist.csv
+
+# ---- Credentials (DPAPI Export-Clixml files) ----
+cvtoolkit/creds/*
+!cvtoolkit/creds/.keep
+*.secret.xml
+*.cred.xml
+
+# ---- Run output / reports / logs ----
+cvtoolkit/output/*
+!cvtoolkit/output/.keep
+Integrated-Reports/
+PreCheck-Reports/
+*.log
+Transcript-*.txt
+Run-Summary.*
+
+# ---- Installer binaries ----
+*.exe
+*.msi
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+
+# ---- Local secret-scan word list (real names you never want committed) ----
+.secret-denylist.txt
+
+# ---- Editor / OS ----
+.vscode/
+*.bak
+Thumbs.db
+.DS_Store
