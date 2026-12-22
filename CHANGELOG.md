@@ -2,6 +2,16 @@
 
 All notable changes to this toolkit. Newest first. Versions refer to the launcher (`INVOKE PRECHECK SCRIPT.ps1`).
 
+## [3.0.8] - report layout, filters and PDF
+- Related checks are grouped under headings (server and access, vCenter and VM configuration, storage, network, agents, guest OS
+  state) and numbered 1-25 in that order. The checks CSV has a new `Group` column.
+- Filter bar with checkbox dropdowns for VMs (with search) and check status, and a switch between per-VM and consolidated view.
+- Export PDF prints only the VMs and checks that are shown (choose "Save as PDF"). Works offline.
+- "VM Configuration" (was "VM Space & Configuration") is always INFO; low datastore space or old VMware Tools are notes only.
+- An independent persistent disk is WARNING. Independent non-persistent and physical RDM stay FAIL.
+- "Access Privileges Check" heading shortened.
+- Ubuntu/Debian: installed Zabbix and RiverMeadow packages were never detected. Fixed. Netplan routes now show their gateway.
+
 ## [3.0.7] - report changes
 - Point 3 (access privileges) is PASS when the guest login works and every other check could be run. The privilege level is still
   shown as a note. It stays WARNING/FAIL when a check could not be collected.

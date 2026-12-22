@@ -32,7 +32,7 @@ function Get-VMHostNetworkAdapter { }
 function Get-Cluster { }
 function Get-Datacenter { }
 function Get-NetworkAdapter { }
-function Get-HardDisk { }
+function Get-HardDisk { if ($env:MOCK_DISK) { [pscustomobject]@{ Name = 'Hard disk 1'; CapacityGB = 10; Persistence = $env:MOCK_DISK; StorageFormat = 'Thin'; DiskType = 'Flat'; Filename = '[ds] a.vmdk'; ExtensionData = [pscustomobject]@{ ControllerKey = 1; UnitNumber = 0; Backing = $null } } } }
 function Get-Snapshot { }
 function Get-Datastore { }
 function Get-AdvancedSetting { }

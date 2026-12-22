@@ -39,8 +39,8 @@ Describe 'Linux guest login' -Skip:(-not $IsLinux) {
         $r = Invoke-Precheck -GuestUser 'root'
         $r.Checks.Count | Should -Be 25 -Because $r.Log
         $r.Checks[0].GuestAccess | Should -Be 'OK (vCenter API)' -Because $r.Log
-        ($r.Checks | Where-Object No -EQ 5).Status | Should -Be 'PASS'
-        ($r.Checks | Where-Object No -EQ 25).Details | Should -Match 'Uptime : \d'
+        ($r.Checks | Where-Object Check -EQ 'Kernel Version').Status | Should -Be 'PASS'
+        ($r.Checks | Where-Object Check -EQ 'Pending Reboot').Details | Should -Match 'Uptime : \d'
         $r.LeftBehind | Should -BeNullOrEmpty
     }
     It 'still uses VMware Tools when the ESXi host is reachable' {
@@ -65,7 +65,7 @@ Describe 'Linux guest login' -Skip:(-not $IsLinux) {
         param($Esxi)
         if ($Esxi -eq 'ok' -and -not $script:listener) { Set-ItResult -Skipped -Because 'port 443 cannot be opened here'; return }
         $r = Invoke-Precheck -GuestUser 'someone-else' -Esxi $Esxi
-        ($r.Checks | Where-Object No -EQ 3).Status | Should -Be 'FAIL'
+        ($r.Checks | Where-Object Check -EQ 'Access Privileges Check').Status | Should -Be 'FAIL'
         $r.Logins.Count | Should -Be 1 -Because 'repeating a rejected password can lock the account'
         $r.Html | Should -Match 'rejected the user name/password'
         $r.Html | Should -Not -Match 'HOSTNAME\\user'
@@ -84,25 +84,47 @@ Describe 'Linux guest login' -Skip:(-not $IsLinux) {
 
         It 'point 3 is PASS for a non-root login that could run every other check' {
             Set-GuestCommand @{ id = 'echo 1000'; sudo = 'exit 1'; systemctl = 'exit 0' }
-            $c = (Invoke-Precheck -GuestUser 'root').Checks | Where-Object No -EQ 3
+            $c = (Invoke-Precheck -GuestUser 'root').Checks | Where-Object Check -EQ 'Access Privileges Check'
             $c.Status | Should -Be 'PASS'
             $c.Details | Should -Match 'Note : Non-root user'
         }
         It 'point 3 stays WARNING when another check could not be collected' {
             Set-GuestCommand @{ id = 'echo 1000'; sudo = 'exit 1'; systemctl = 'exit 0'; uname = 'exit 0' }
             $c = (Invoke-Precheck -GuestUser 'root').Checks
-            ($c | Where-Object No -EQ 5).Status | Should -Be 'UNVERIFIED'
-            ($c | Where-Object No -EQ 3).Status | Should -Be 'WARNING'
+            ($c | Where-Object Check -EQ 'Kernel Version').Status | Should -Be 'UNVERIFIED'
+            ($c | Where-Object Check -EQ 'Access Privileges Check').Status | Should -Be 'WARNING'
         }
         It 'point 8 looks up the hostname and the IP in DNS' {
             Set-GuestCommand @{ ip = 'case "$*" in *get*) echo "8.8.8.8 via 192.0.2.1 src 192.0.2.44";; esac'; dig = 'case "$*" in *-x*192.0.2.44*) echo linux01.example.local.;; *-x*) ;; *) echo 192.0.2.44;; esac' }
-            $c = (Invoke-Precheck -GuestUser 'root').Checks | Where-Object No -EQ 8
+            $c = (Invoke-Precheck -GuestUser 'root').Checks | Where-Object Check -EQ 'DNS Resolution'
             $c.Status | Should -Be 'PASS' -Because $c.Details
             $c.Details | Should -Match 'Forward : hostname \S+ -> 192\.0\.2\.44'
             $c.Details | Should -Match 'Reverse : IP 192\.0\.2\.44 -> linux01\.example\.local'
         }
         It 'point 15 is called Disk Details' {
-            ((Invoke-Precheck -GuestUser 'root').Checks | Where-Object No -EQ 15).Check | Should -BeExactly 'Disk Details'
+            (Invoke-Precheck -GuestUser 'root').Checks.Check | Should -Contain 'Disk Details'
+        }
+        It 'groups related checks and numbers them 1 to 25 in that order' {
+            $r = Invoke-Precheck -GuestUser 'root'
+            ($r.Checks.No -join ',') | Should -Be ((1..25) -join ',')
+            ($r.Checks.Check | Select-Object -Unique).Count | Should -Be 25
+            @($r.Checks.Group | Select-Object -Unique).Count | Should -Be 6
+            $prev = ''; $seen = @(); foreach ($g in $r.Checks.Group) { if ($g -ne $prev) { $seen | Should -Not -Contain $g; $seen += $g; $prev = $g } }
+            $r.Html | Should -Match 'Export PDF'
+        }
+        It 'VM Configuration is INFO even with findings' {
+            $c = (Invoke-Precheck -GuestUser 'root').Checks | Where-Object Check -EQ 'VM Configuration'
+            $c.Status | Should -Be 'INFO'
+            $c.Details | Should -Match 'Note : VMware Tools upgrade'
+        }
+        It 'disk mode <Mode> is <Status>' -TestCases @(@{ Mode = 'Persistent'; Status = 'PASS' }, @{ Mode = 'IndependentPersistent'; Status = 'WARNING' }, @{ Mode = 'IndependentNonPersistent'; Status = 'FAIL' }) {
+            param($Mode, $Status)
+            $env:MOCK_DISK = $Mode
+            try { ((Invoke-Precheck -GuestUser 'root').Checks | Where-Object Check -EQ 'Disk Mode').Status | Should -Be $Status } finally { Remove-Item Env:MOCK_DISK }
+        }
+        It 'finds an installed Zabbix package on Debian/Ubuntu' {
+            Set-GuestCommand @{ 'dpkg-query' = 'echo "zabbix-agent2 ii "' }
+            ((Invoke-Precheck -GuestUser 'root').Checks | Where-Object Check -Like 'Zabbix*').Details | Should -Match 'Installation evidence: zabbix-agent2'
         }
     }
     It 'launcher asks for a missing GuestCredProfile once, saves it and finishes the precheck' {

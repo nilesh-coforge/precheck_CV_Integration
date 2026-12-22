@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    VMware Migration Pre-Check (25-point) for Windows & Linux VMs.   v4.8
+    VMware Migration Pre-Check (25-point) for Windows & Linux VMs.   v4.9
     Connects to vCenter, logs in to each guest (VMware Tools -> WinRM / SSH fallback),
     and produces one HTML report (VM dropdown, clickable PASS/WARNING/FAIL cards with
     consolidated view, evidence per check).
@@ -12,6 +12,11 @@
     VMware Tools method: the guest script is COPIED into the VM as a file (Copy-VMGuestFile),
     executed with 'powershell -ExecutionPolicy Bypass -File' (or 'bash file'), the output is written
     to a file inside the guest and copied back. Needs NO WinRM / SSH ports.
+
+    v4.9 changes (report)
+      - Checks are grouped by topic and numbered in that order (see $CheckLayout). Numbers in the notes below are the old ones.
+      - Filter bar: VM and status checkbox dropdowns, Export PDF (browser print, works offline) of what is shown.
+      - 'VM Configuration' is always INFO. An independent persistent disk is WARNING instead of FAIL.
 
     v4.8 changes (report)
       - #3 is PASS when the guest login works and every other check could be run.
@@ -99,7 +104,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$ToolVersion = 'v4.8'
+$ToolVersion = 'v4.9'
 $CB0 = [string][char]0x2610
 $CB1 = [string][char]0x2611
 function CB([bool]$b) { if ($b) { $CB1 } else { $CB0 } }
@@ -580,7 +585,7 @@ S RMS
 r1=$(ls -d /opt/*rivermeadow* /opt/*RiverMeadow* /opt/rms* /usr/local/*rivermeadow* 2>/dev/null)
 rp=''
 if command -v rpm >/dev/null 2>&1; then rp=$(rpm -qa 2>/dev/null | grep -iE "$RMS" || true); fi
-if command -v dpkg-query >/dev/null 2>&1; then rd=$(dpkg-query -W -f='${binary:Package} ${db:Status-Abbrev}\n' 2>/dev/null | grep -iE "$RMS" | grep -E ' ii$' || true); rp="${rp}${rd:+\n$rd}"; fi
+if command -v dpkg-query >/dev/null 2>&1; then rd=$(dpkg-query -W -f='${binary:Package} ${db:Status-Abbrev}\n' 2>/dev/null | grep -iE "$RMS" | grep -E ' ii *$' || true); rp=$(printf '%s\n%s' "$rp" "$rd" | grep .); fi
 units=''
 if command -v systemctl >/dev/null 2>&1; then
   u1=$(systemctl list-units --all --type=service --no-legend --no-pager 2>/dev/null | awk '{print $1}' | grep -iE "$RMS" || true)
@@ -611,7 +616,7 @@ if command -v systemctl >/dev/null 2>&1; then KV RMS_COLLECTED Yes; else KV RMS_
 S ZABBIX
 zp=''
 if command -v rpm >/dev/null 2>&1; then zp=$(rpm -qa 2>/dev/null | grep -iE '^zabbix-agent(2)?([.-]|$)' || true); fi
-if command -v dpkg-query >/dev/null 2>&1; then zd=$(dpkg-query -W -f='${binary:Package} ${db:Status-Abbrev}\n' 2>/dev/null | grep -iE '^zabbix-agent(2)? ' | grep -E ' ii$' || true); zp=$(printf '%s\n%s' "$zp" "$zd" | grep .); fi
+if command -v dpkg-query >/dev/null 2>&1; then zd=$(dpkg-query -W -f='${binary:Package} ${db:Status-Abbrev}\n' 2>/dev/null | grep -iE '^zabbix-agent(2)? ' | grep -E ' ii *$' || true); zp=$(printf '%s\n%s' "$zp" "$zd" | grep .); fi
 zunits=''
 if command -v systemctl >/dev/null 2>&1; then
   zunits=$( { systemctl list-units --all --type=service --no-legend --no-pager 2>/dev/null; systemctl list-unit-files --type=service --no-legend --no-pager 2>/dev/null; } | awk '{print $1}' | grep -iE '^zabbix-agent(2)?\.service$' | sort -u)
@@ -663,7 +668,7 @@ for f in /etc/sysconfig/network-scripts/route-* /etc/sysconfig/network/routes /e
     pr="$pr$a,$g;"
   done
 done
-if ls /etc/netplan/*.yaml >/dev/null 2>&1; then echo "> netplan routes"; grep -A2 -E 'to:' /etc/netplan/*.yaml; pr="$pr$(grep -hE 'to:' /etc/netplan/*.yaml | awk '{print $NF}' | tr '\n' ';')"; fi
+if ls /etc/netplan/*.yaml >/dev/null 2>&1; then echo "> netplan routes"; grep -A2 -E 'to:' /etc/netplan/*.yaml; pr="$pr$(cat /etc/netplan/*.yaml 2>/dev/null | tr -d "\"'" | awk 'function out(){if(d!="")printf "%s,%s;",d,g; d="";g=""} /^ *- /{out()} / to:/{d=$NF; sub("/32$","",d)} / via:/{g=$NF} END{out()}')"; fi
 if command -v nmcli >/dev/null 2>&1; then
   for c in $(nmcli -t -f NAME con show --active 2>/dev/null | tr ' ' '#'); do
     cn=$(echo "$c" | tr '#' ' '); r=$(nmcli -g ipv4.routes con show "$cn" 2>/dev/null)
@@ -1122,7 +1127,27 @@ function Invoke-GuestCollection {
 # ----------------------------------------------------------------------------------------------
 function New-Check {
     param([int]$No, [string]$Item, [string]$Status, [string[]]$Details, [string]$Evidence = '', [string]$Action = '')
-    [pscustomobject]@{ No = $No; Item = $Item; Status = $Status; Details = (($Details | Where-Object { $null -ne $_ }) -join "`n"); Evidence = $Evidence; Action = $Action }
+    [pscustomobject]@{ No = $No; Group = 'Server and Access'; Item = $Item; Status = $Status; Details = (($Details | Where-Object { $null -ne $_ }) -join "`n"); Evidence = $Evidence; Action = $Action }
+}
+# Report order. The numbers are the ones used in Get-VMPreCheck; Set-CheckLayout renumbers the checks 1..25 in this order.
+$CheckLayout = @(
+    @{ Group = 'Server and Access';            Checks = 1, 4, 5, 3 },
+    @{ Group = 'vCenter and VM Configuration'; Checks = 2, 6, 14 },
+    @{ Group = 'Storage and Backup Readiness'; Checks = 15, 16, 17, 13 },
+    @{ Group = 'Network';                      Checks = 7, 9, 8, 10, 11, 12 },
+    @{ Group = 'Agents and Tools';             Checks = 18, 19, 20, 21, 22 },
+    @{ Group = 'Guest OS State';               Checks = 23, 24, 25 }
+)
+function Set-CheckLayout($Checks) {
+    $n = 0; $byOldNo = @{}
+    foreach ($c in $Checks) { $byOldNo[[int]$c.No] = $c }   # looked up first: the numbers change below
+    foreach ($g in $CheckLayout) {
+        foreach ($old in $g.Checks) {
+            $n++
+            $c = $byOldNo[$old]
+            if ($c) { $c.Group = $g.Group; $c.No = $n; $c }
+        }
+    }
 }
 function Get-VMFolderPath($VM) {
     $parts = @()
@@ -1333,11 +1358,11 @@ function Get-VMPreCheck {
             else { $st = 'WARNING'; $msg = 'Non-root user without passwordless sudo - privileged details may be limited' }
         }
         $c3Msg = $msg
-        [void]$checks.Add((New-Check 3 'Access Privileges Check / Root User Credentials' $st @("$(CB ($st -eq 'PASS')) Verified", "Credential used : $gUser via $gMethod", $msg) (& $GEv 'IDENTITY') 'Use an account with local admin / root (sudo) rights'))
+        [void]$checks.Add((New-Check 3 'Access Privileges Check' $st @("$(CB ($st -eq 'PASS')) Verified", "Credential used : $gUser via $gMethod", $msg) (& $GEv 'IDENTITY') 'Use an account with local admin / root (sudo) rights'))
     } elseif ($access -eq 'SKIPPED') {
-        [void]$checks.Add((New-Check 3 'Access Privileges Check / Root User Credentials' 'UNVERIFIED' @("$CB0 Verified", $accessText) '' 'Power on VM and re-run'))
+        [void]$checks.Add((New-Check 3 'Access Privileges Check' 'UNVERIFIED' @("$CB0 Verified", $accessText) '' 'Power on VM and re-run'))
     } else {
-        [void]$checks.Add((New-Check 3 'Access Privileges Check / Root User Credentials' 'FAIL' @("$CB0 Verified", "Credential supplied : $credUser", 'Guest login / execution failed - see Guest Access Diagnostics for each attempt and the fix.') (($diag) -join "`n") 'Fix guest access (see Guest Access Diagnostics)'))
+        [void]$checks.Add((New-Check 3 'Access Privileges Check' 'FAIL' @("$CB0 Verified", "Credential supplied : $credUser", 'Guest login / execution failed - see Guest Access Diagnostics for each attempt and the fix.') (($diag) -join "`n") 'Fix guest access (see Guest Access Diagnostics)'))
     }
 
     # 4 OS version
@@ -1475,8 +1500,8 @@ function Get-VMPreCheck {
         [void]$checks.Add((New-Check 13 'Snapshot Validation' 'FAIL' $d (($snaps | ForEach-Object { "[vCenter] $($_.Name) Created=$($_.Created) SizeGB=$([math]::Round($_.SizeGB,2)) PowerState=$($_.PowerState)" }) -join "`n") 'Delete / consolidate existing snapshots'))
     }
 
-    # 14 VM space & configuration
-    $d = @(); $st = 'PASS'; $warn = @()
+    # 14 VM configuration (always INFO; findings are listed as notes)
+    $d = @(); $warn = @()
     $cps = $v.Config.Hardware.NumCoresPerSocket
     $d += "vCPU : $($vm.NumCpu) ($cps cores/socket) | Memory : $($vm.MemoryGB) GB"
     $d += "Provisioned : $([math]::Round($vm.ProvisionedSpaceGB,2)) GB | Used : $([math]::Round($vm.UsedSpaceGB,2)) GB | Disks : $($disks.Count) ($([math]::Round((($disks | Measure-Object CapacityGB -Sum).Sum),2)) GB)"
@@ -1487,17 +1512,16 @@ function Get-VMPreCheck {
     foreach ($ds in $dss) {
         $pct = 0; if ($ds.CapacityGB) { $pct = [math]::Round($ds.FreeSpaceGB * 100 / $ds.CapacityGB, 1) }
         $d += "Datastore : $($ds.Name) (Free $([math]::Round($ds.FreeSpaceGB,1)) of $([math]::Round($ds.CapacityGB,1)) GB, $pct% free)"
-        if ($pct -lt 5) { $st = 'FAIL'; $warn += "FAIL : Datastore $($ds.Name) critically low ($pct% free)" }
-        elseif ($pct -lt $DatastoreFreeWarnPct) { $warn += "WARNING : Datastore $($ds.Name) below $DatastoreFreeWarnPct% free ($pct%)" }
+        if ($pct -lt 5) { $warn += "Note : Datastore $($ds.Name) critically low ($pct% free)" }
+        elseif ($pct -lt $DatastoreFreeWarnPct) { $warn += "Note : Datastore $($ds.Name) below $DatastoreFreeWarnPct% free ($pct%)" }
     }
     $ts = "$($v.Guest.ToolsVersionStatus2)"
-    if ($ts -eq 'guestToolsNotInstalled') { $warn += 'WARNING : VMware Tools not installed' }
-    elseif ($ts -match 'SupportedOld|NeedUpgrade|TooOld|Blacklisted|Unmanaged') { $warn += "WARNING : VMware Tools upgrade recommended ($ts)" }
-    if ($v.Guest.ToolsRunningStatus -ne 'guestToolsRunning' -and $vm.PowerState -eq 'PoweredOn') { $warn += 'WARNING : VMware Tools not running' }
-    if ($cfgOS -and $toolsOS -and $cfgOS -ne $toolsOS) { $warn += "WARNING : Guest OS type mismatch: configured '$cfgOS' but running '$toolsOS'" }
-    if ($warn.Count -and $st -eq 'PASS') { $st = 'WARNING' }
+    if ($ts -eq 'guestToolsNotInstalled') { $warn += 'Note : VMware Tools not installed' }
+    elseif ($ts -match 'SupportedOld|NeedUpgrade|TooOld|Blacklisted|Unmanaged') { $warn += "Note : VMware Tools upgrade recommended ($ts)" }
+    if ($v.Guest.ToolsRunningStatus -ne 'guestToolsRunning' -and $vm.PowerState -eq 'PoweredOn') { $warn += 'Note : VMware Tools not running' }
+    if ($cfgOS -and $toolsOS -and $cfgOS -ne $toolsOS) { $warn += "Note : Guest OS type mismatch: configured '$cfgOS' but running '$toolsOS'" }
     $d += $warn
-    [void]$checks.Add((New-Check 14 'VM Space & Configuration' $st $d ("[vCenter] NumCpu=$($vm.NumCpu) CoresPerSocket=$cps MemoryGB=$($vm.MemoryGB) HW=$($v.Config.Version) Firmware=$($v.Config.Firmware) SecureBoot=$sbt ToolsStatus=$ts`n" + (($dss | ForEach-Object { "[vCenter] Datastore $($_.Name) Capacity=$([math]::Round($_.CapacityGB,1))GB Free=$([math]::Round($_.FreeSpaceGB,1))GB" }) -join "`n")) 'Review VM configuration warnings (datastore free space, VMware Tools version, Guest OS type)'))
+    [void]$checks.Add((New-Check 14 'VM Configuration' 'INFO' $d ("[vCenter] NumCpu=$($vm.NumCpu) CoresPerSocket=$cps MemoryGB=$($vm.MemoryGB) HW=$($v.Config.Version) Firmware=$($v.Config.Firmware) SecureBoot=$sbt ToolsStatus=$ts`n" + (($dss | ForEach-Object { "[vCenter] Datastore $($_.Name) Capacity=$([math]::Round($_.CapacityGB,1))GB Free=$([math]::Round($_.FreeSpaceGB,1))GB" }) -join "`n")) 'Review VM configuration warnings (datastore free space, VMware Tools version, Guest OS type)'))
 
     # 15 Disk details
     $d = @('Filesystems / Utilization (source: VMware Tools) :'); $st = 'PASS'
@@ -1534,7 +1558,8 @@ function Get-VMPreCheck {
         $ctl = $devices | Where-Object { $_.Key -eq $ck } | Select-Object -First 1
         $ctlTxt = '-'; if ($ctl) { $ctlTxt = "$($ctl.DeviceInfo.Label) $($ctl.BusNumber):$($hd.ExtensionData.UnitNumber) ($($ctl.GetType().Name -replace '^Virtual',''))" }
         $d += "$($hd.Name) | $([math]::Round($hd.CapacityGB,2)) GB | $mode | $fmt | $typ | $ctlTxt"
-        if ($mode -ne 'Dependent') { $st = 'FAIL'; $d += "FAIL : $($hd.Name) is $mode - excluded from snapshots" }
+        if ("$($hd.Persistence)" -eq 'IndependentPersistent') { if ($st -eq 'PASS') { $st = 'WARNING' }; $d += "WARNING : $($hd.Name) is $mode - excluded from snapshots" }
+        elseif ($mode -ne 'Dependent') { $st = 'FAIL'; $d += "FAIL : $($hd.Name) is $mode - excluded from snapshots, changes are lost at power off" }
         if ($typ -eq 'RawPhysical') { $st = 'FAIL'; $d += "FAIL : $($hd.Name) is a physical-mode RDM" }
         elseif ($typ -eq 'RawVirtual' -and $st -eq 'PASS') { $st = 'WARNING'; $d += "WARNING : $($hd.Name) is a virtual-mode RDM" }
         $dEv += "[vCenter] $($hd.Name) File=$($hd.Filename) Persistence=$($hd.Persistence) Format=$fmt Type=$typ"
@@ -1763,6 +1788,8 @@ function Get-VMPreCheck {
         $c3.Details = @("$CB1 Verified", "Credential used : $gUser via $gMethod", 'Guest login works and all other checks could be run', "Note : $c3Msg") -join "`n"
     }
 
+    $checks = @(Set-CheckLayout $checks)
+
     # ---------------- Evidence files ----------------
     $evTxt = New-Object System.Text.StringBuilder
     [void]$evTxt.AppendLine("Pre-check evidence : $($vm.Name)   generated $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') by $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME")
@@ -1793,24 +1820,22 @@ function Get-VMPreCheck {
 function Get-Badge([string]$s) { $t = $s; if ($s -eq 'NA') { $t = 'N/A' }; "<span class='b $s'>$t</span>" }
 function Format-Det([string]$s) { (HE $s) -replace "`r?`n", '<br>' }
 
-function New-ConsolidatedPanel($Results, [string]$Status, [string]$Title) {
-    $sel = @($Results | Where-Object { $Status -eq 'ALL' -or $_.Overall -eq $Status })
+function New-ConsolidatedPanel($Results) {
+    # every check of every VM in one table; the filter bar decides which rows are visible
     $sb = New-Object System.Text.StringBuilder
-    [void]$sb.Append("<div class='panel con' id='con-$Status' style='display:none'><h3 style='margin-top:0'>$Title - $($sel.Count) VM(s)</h3>")
-    if (-not $sel.Count) { [void]$sb.Append('<p>No VMs in this category.</p></div>'); return $sb.ToString() }
-    [void]$sb.Append("<label class='opt'><input type='checkbox' onchange=`"showPass('con-$Status',this.checked)`" $(if ($Status -eq 'PASS') { 'checked' })> Show PASS / INFO / N/A checks</label>")
-    [void]$sb.Append("<table><thead><tr><th style='width:150px'>VM Name</th><th style='width:130px'>Hostname / IP</th><th style='width:45px'>No.</th><th style='width:220px'>Check Item</th><th style='width:95px'>Status</th><th>Details / Status</th><th style='width:220px'>Action</th></tr></thead><tbody>")
-    foreach ($r in $Sel) {
-        [void]$sb.Append("<tr class='vmhead'><td colspan='7'><b>$(HE $r.VMName)</b> &nbsp; $(Get-Badge $r.Overall) &nbsp; <span class='mini'>Hostname $(HE $r.Hostname) | IP $(HE $r.IP) | OS $(HE $r.OS) | Cluster $(HE $r.Cluster) | Guest access: $(HE $r.AccessText)</span></td></tr>")
+    [void]$sb.Append("<div class='panel' id='con' style='display:none'><h3 style='margin-top:0'>Consolidated View</h3>")
+    [void]$sb.Append("<table><thead><tr><th style='width:45px'>No.</th><th style='width:230px'>Check Item</th><th style='width:95px'>Status</th><th>Details / Status</th><th style='width:220px'>Action</th></tr></thead>")
+    $idx = 0
+    foreach ($r in $Results) {
+        $idx++
+        [void]$sb.Append("<tbody class='blk' data-vm='vm$idx'><tr class='vmhead'><td colspan='5'><b>$(HE $r.VMName)</b> &nbsp; $(Get-Badge $r.Overall) &nbsp; <span class='mini'>Hostname $(HE $r.Hostname) | IP $(HE $r.IP) | OS $(HE $r.OS) | Cluster $(HE $r.Cluster) | Guest access: $(HE $r.AccessText)</span></td></tr>")
         foreach ($ck in $r.Checks) {
-            $isOk = ($ck.Status -in 'PASS', 'NA', 'INFO')
-            $cls = "r-$($ck.Status)"; if ($isOk) { $cls += ' okrow' }
-            $hide = ''; if ($isOk -and $Status -ne 'PASS') { $hide = " style='display:none'" }
-            $act = ''; if (-not $isOk) { $act = HE $ck.Action }
-            [void]$sb.Append("<tr class='$cls'$hide><td>$(HE $r.VMName)</td><td>$(HE $r.Hostname)<br>$(HE $r.IP)</td><td class='c'>$($ck.No)</td><td>$(HE $ck.Item)</td><td>$(Get-Badge $ck.Status)</td><td class='det'>$(Format-Det $ck.Details)</td><td>$act</td></tr>")
+            $act = ''; if ($ck.Status -notin 'PASS', 'NA', 'INFO') { $act = HE $ck.Action }
+            [void]$sb.Append("<tr class='r-$($ck.Status)' data-s='$($ck.Status)'><td class='c'>$($ck.No)</td><td>$(HE $ck.Item)</td><td>$(Get-Badge $ck.Status)</td><td class='det'>$(Format-Det $ck.Details)</td><td>$act</td></tr>")
         }
+        [void]$sb.Append('</tbody>')
     }
-    [void]$sb.Append('</tbody></table></div>')
+    [void]$sb.Append('</table></div>')
     return $sb.ToString()
 }
 
@@ -1837,7 +1862,7 @@ td.c{text-align:center}.det{font-family:Consolas,'Segoe UI',monospace;font-size:
 .b{display:inline-block;padding:2px 9px;border-radius:10px;font-size:11px;font-weight:700;color:#fff}
 .PASS{background:#12b76a}.WARNING{background:#f79009}.FAIL{background:#f04438}.INFO{background:#2e90fa}.NA{background:#98a2b3}.UNVERIFIED{background:#7a5af8}.OK{background:#12b76a}.FAILED{background:#f04438}.SKIPPED{background:#98a2b3}.NOTFOUND{background:#f04438}
 tr.r-FAIL td{background:#fef3f2}tr.r-WARNING td{background:#fffaeb}tr.r-UNVERIFIED td{background:#f6f5ff;color:#667085}
-tr.vmhead td{background:#e8eef7;border-top:2px solid #1f3b63}
+tr.vmhead td{background:#e8eef7;border-top:2px solid #1f3b63}tr.grp td{background:#dfe8f4;color:#0b2e59;font-weight:700;padding:6px 10px}
 .vm{background:#fff;border-radius:10px;box-shadow:0 2px 8px #0001;margin-bottom:18px;overflow:hidden}
 .vm summary{padding:12px 16px;background:#f2f6fb;cursor:pointer;font-size:15px}.vmn{font-weight:700;margin-right:8px}.mini{margin-left:14px;color:#475467;font-size:12px}
 .meta{padding:8px 16px;color:#344054}.act{padding:6px 16px 14px}.act li{margin:4px 0}
@@ -1845,30 +1870,73 @@ tr.vmhead td{background:#e8eef7;border-top:2px solid #1f3b63}
 .diag.ok{background:#ecfdf3;border-left-color:#12b76a}
 .ev{margin-top:6px;white-space:normal}.ev summary{cursor:pointer;color:#1f5fa8;font-size:11px;font-weight:600;font-family:'Segoe UI',Arial,sans-serif}
 .ev pre{background:#0f172a;color:#e2e8f0;padding:8px 10px;border-radius:6px;max-height:340px;overflow:auto;font-size:11px;white-space:pre-wrap;margin:6px 0 0}
-.bar{display:flex;gap:10px;align-items:center;margin-bottom:12px}select,button{padding:6px 10px;border:1px solid #98a2b3;border-radius:6px;background:#fff}
-.opt{display:inline-block;margin-bottom:10px;font-size:12px;color:#344054}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:14px;padding:10px 14px;background:#fff;border-radius:10px;box-shadow:0 2px 8px #0002;position:sticky;top:0;z-index:5}
+button,.dd>summary{padding:6px 12px;border:1px solid #98a2b3;border-radius:6px;background:#fff;font:inherit;cursor:pointer}
+button:hover,.dd>summary:hover{background:#f2f6fb}button.on{background:#1f3b63;color:#fff;border-color:#1f3b63}button.pdf{background:#1f5fa8;color:#fff;border-color:#1f5fa8;font-weight:600}
+.dd{position:relative}.dd>summary{list-style:none;min-width:150px}.dd>summary::-webkit-details-marker{display:none}.dd>summary:after{content:'\25BE';float:right;margin-left:10px}
+.dd>div{position:absolute;left:0;top:calc(100% + 4px);min-width:250px;max-height:340px;overflow:auto;background:#fff;border:1px solid #98a2b3;border-radius:8px;box-shadow:0 8px 24px #0003;padding:8px;z-index:9}
+.dd label{display:block;padding:5px 6px;border-radius:5px;cursor:pointer;white-space:nowrap}.dd label:hover{background:#f2f6fb}.dd label.all{font-weight:700;border-bottom:1px solid #e4e7ec;border-radius:0;margin-bottom:4px}
+.dd input[type=text]{width:100%;box-sizing:border-box;padding:6px 8px;margin-bottom:6px;border:1px solid #98a2b3;border-radius:6px;font:inherit}
+.sep{width:1px;height:24px;background:#d0d5dd}#shown{color:#475467;margin-left:auto}#pinfo{display:none}
 .legend span{margin-right:6px}.foot{color:#667085;padding:10px 32px 30px}
-@media print{.bar{display:none}.vm{break-inside:avoid}}
+@page{size:A4 landscape;margin:10mm}
+@media print{
+*{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+body{background:#fff;font-size:10px}.hdr{padding:12px 16px}.hdr h1{font-size:18px}.wrap{padding:10px 0}.foot{padding:6px 0}
+.bar,.cards,.diag.ok,.ev:not([open]){display:none!important}#pinfo{display:block;margin:0 0 10px}
+.panel,.vm{box-shadow:none;border:1px solid #d0d5dd;border-radius:0;overflow:visible}.det{font-size:9px;line-height:1.4}td,th{padding:4px 6px}
+tr{break-inside:avoid}tr.grp,tr.vmhead,.vm summary,h3,h4{break-after:avoid}thead{display:table-header-group}.ev pre{max-height:none}a{color:inherit;text-decoration:none}
+}
 </style>
 <script>
-function showPass(id,on){var r=document.querySelectorAll('#'+id+' tr.okrow');for(var i=0;i<r.length;i++){r[i].style.display=on?'':'none';}}
+var view='vm';
+function all(q,root){return Array.prototype.slice.call((root||document).querySelectorAll(q));}
+function el(id){return document.getElementById(id);}
+function show(e,on){e.style.display=on?'':'none';}
+function picked(id){return all('#'+id+' input[data-v]').filter(function(x){return x.checked;}).map(function(x){return x.getAttribute('data-v');});}
+function mark(id,f){all('#'+id+' input[data-v]').forEach(function(x){x.checked=f(x);});apply();}
+function label(id,name){
+  var t=all('#'+id+' input[data-v]'),c=t.filter(function(x){return x.checked;}),a=el(id).querySelector('.all input');
+  a.checked=(c.length===t.length);a.indeterminate=(c.length>0&&c.length<t.length);
+  var txt=c.length===t.length?'All':c.length===0?'None':c.length<3?c.map(function(x){return x.getAttribute('data-n');}).join(', '):c.length+' of '+t.length;
+  el(id).querySelector('summary').textContent=name+': '+txt;return txt;
+}
+function apply(){
+  var v=picked('ddvm'),s=picked('ddst'),every=s.length===all('#ddst input[data-v]').length,nv=0,nc=0;
+  all('.blk').forEach(function(b){
+    var on=v.indexOf(b.getAttribute('data-vm'))>=0,n=0;
+    all('tr[data-s]',b).forEach(function(r){var m=s.indexOf(r.getAttribute('data-s'))>=0;show(r,m);if(m){n++;}});
+    all('tr.grp',b).forEach(function(g){var r=g.nextElementSibling,any=false;while(r&&!r.classList.contains('grp')){if(r.style.display!=='none'){any=true;}r=r.nextElementSibling;}show(g,any);});
+    all('li[data-s]',b).forEach(function(l){show(l,s.indexOf(l.getAttribute('data-s'))>=0);});
+    all('.act',b).forEach(function(a){show(a,all('li',a).some(function(l){return l.style.display!=='none';}));});
+    show(b,on&&(n>0||every));
+    if(on&&n>0&&b.classList.contains('vm')){nv++;nc+=n;}
+  });
+  all('#sum tr[data-vm]').forEach(function(r){show(r,v.indexOf(r.getAttribute('data-vm'))>=0);});
+  show(el('con'),view==='con'&&nc>0);show(el('vms'),view==='vm');show(el('empty'),nc===0);
+  el('bvm').className=view==='vm'?'on':'';el('bcon').className=view==='con'?'on':'';
+  var a=label('ddvm','VMs'),b=label('ddst','Status');
+  el('shown').textContent='Showing '+nv+' of '+all('.vm').length+' VMs, '+nc+' of '+all('.vm tr[data-s]').length+' checks';
+  el('pinfo').textContent='Filter - VMs: '+a+' | Check status: '+b+' | '+el('shown').textContent;
+}
+function clr(){all('.card').forEach(function(c){c.classList.remove('sel');});}
+function setView(x){view=x;apply();}
 function flt(s){
-  var c=document.querySelectorAll('.con');for(var i=0;i<c.length;i++){c[i].style.display='none';}
-  var k=document.querySelectorAll('.card');for(var i=0;i<k.length;i++){k[i].classList.remove('sel');}
-  var cd=document.getElementById('card-'+s); if(cd){cd.classList.add('sel');}
-  var p=document.getElementById('con-'+s); if(p){p.style.display='';}
-  var e=document.querySelectorAll('.vm');
-  for(var i=0;i<e.length;i++){var m=(s==='ALL'||e[i].getAttribute('data-st')===s);e[i].style.display=m?'':'none';e[i].open=m;}
-  document.getElementById('sel').value='all';
-  if(p){p.scrollIntoView({behavior:'smooth'});}
+  clr();el('card-'+s).classList.add('sel');view='con';
+  mark('ddvm',function(x){return s==='ALL'||x.getAttribute('data-o')===s;});
+  el('bar').scrollIntoView({behavior:'smooth'});
 }
-function pick(v){
-  var c=document.querySelectorAll('.con');for(var i=0;i<c.length;i++){c[i].style.display='none';}
-  var k=document.querySelectorAll('.card');for(var i=0;i<k.length;i++){k[i].classList.remove('sel');}
-  document.getElementById('sel').value=v;var e=document.querySelectorAll('.vm');
-  for(var i=0;i<e.length;i++){e[i].style.display=(v==='all'||e[i].id===v)?'':'none';if(e[i].id===v){e[i].open=true;}}
-  if(v!=='all'){document.getElementById(v).scrollIntoView();}
-}
+function pick(v){clr();view='vm';mark('ddvm',function(x){return x.getAttribute('data-v')===v;});el(v).open=true;el('bar').scrollIntoView();}
+function find(t){t=t.toLowerCase();all('#ddvm label[data-n]').forEach(function(l){show(l,l.getAttribute('data-n').toLowerCase().indexOf(t)>=0);});}
+function reset(){clr();view='vm';el('find').value='';find('');all('#ddst input[data-v]').forEach(function(x){x.checked=true;});mark('ddvm',function(){return true;});}
+var shut=[],title=document.title;
+window.addEventListener('beforeprint',function(){
+  shut=all('.vm').filter(function(e){return !e.open;});shut.forEach(function(e){e.open=true;});
+  var s=picked('ddst');document.title=el('bar').getAttribute('data-file')+(s.length===all('#ddst input[data-v]').length?'':'-'+s.join('-'));
+});
+window.addEventListener('afterprint',function(){shut.forEach(function(e){e.open=false;});document.title=title;});
+document.addEventListener('click',function(e){all('.dd[open]').forEach(function(d){if(!d.contains(e.target)){d.open=false;}});});
+window.addEventListener('DOMContentLoaded',apply);
 function tog(o){var e=document.querySelectorAll('.vm');for(var i=0;i<e.length;i++){e[i].open=o;}}
 function evs(o){var e=document.querySelectorAll('details.ev');for(var i=0;i<e.length;i++){e[i].open=o;}}
 </script></head><body>
@@ -1882,12 +1950,9 @@ function evs(o){var e=document.querySelectorAll('details.ev');for(var i=0;i<e.le
 <div class="card f" id="card-FAIL" onclick="flt('FAIL')"><div>Blocked (FAIL)</div><div class="n">$nF</div><div class="h">Click to view details</div></div>
 </div>
 "@)
-    [void]$sb.Append((New-ConsolidatedPanel $Results 'ALL' 'All VMs - Consolidated View'))
-    [void]$sb.Append((New-ConsolidatedPanel $Results 'PASS' 'Ready (PASS) - Consolidated View'))
-    [void]$sb.Append((New-ConsolidatedPanel $Results 'WARNING' 'Needs Attention (WARNING) - Consolidated View'))
-    [void]$sb.Append((New-ConsolidatedPanel $Results 'FAIL' 'Blocked (FAIL) - Consolidated View'))
     [void]$sb.Append(@"
-<div class="panel"><h3 style="margin-top:0">VM Summary</h3>
+<div id="pinfo"></div>
+<div class="panel" id="sum"><h3 style="margin-top:0">VM Summary</h3>
 <table><thead><tr><th>VM Name</th><th>Hostname</th><th>IP Address</th><th>OS</th><th>Cluster</th><th>Guest Access</th><th>Overall</th><th>PASS</th><th>WARN</th><th>FAIL</th><th>UNVERIFIED</th></tr></thead><tbody>
 "@)
     $idx = 0
@@ -1896,18 +1961,23 @@ function evs(o){var e=document.querySelectorAll('details.ev');for(var i=0;i<e.le
         $cP = @($r.Checks | Where-Object { $_.Status -eq 'PASS' }).Count; $cW = @($r.Checks | Where-Object { $_.Status -eq 'WARNING' }).Count
         $cF = @($r.Checks | Where-Object { $_.Status -eq 'FAIL' }).Count; $cU = @($r.Checks | Where-Object { $_.Status -eq 'UNVERIFIED' }).Count
         $r | Add-Member -NotePropertyName Counts -NotePropertyValue @($cP, $cW, $cF, $cU) -Force
-        [void]$sb.Append("<tr><td><a href='#' onclick=`"pick('vm$idx');return false;`">$(HE $r.VMName)</a></td><td>$(HE $r.Hostname)</td><td>$(HE $r.IP)</td><td>$(HE $r.OS)</td><td>$(HE $r.Cluster)</td><td><span class='b $($r.Access)'>$(HE $r.AccessText)</span></td><td>$(Get-Badge $r.Overall)</td><td class='c'>$cP</td><td class='c'>$cW</td><td class='c'>$cF</td><td class='c'>$cU</td></tr>")
+        [void]$sb.Append("<tr data-vm='vm$idx'><td><a href='#' onclick=`"pick('vm$idx');return false;`">$(HE $r.VMName)</a></td><td>$(HE $r.Hostname)</td><td>$(HE $r.IP)</td><td>$(HE $r.OS)</td><td>$(HE $r.Cluster)</td><td><span class='b $($r.Access)'>$(HE $r.AccessText)</span></td><td>$(Get-Badge $r.Overall)</td><td class='c'>$cP</td><td class='c'>$cW</td><td class='c'>$cF</td><td class='c'>$cU</td></tr>")
     }
     [void]$sb.Append("</tbody></table>`n<p class=`"legend`"><span class=`"b PASS`">PASS</span>Validated OK <span class=`"b WARNING`">WARNING</span>Review / action recommended <span class=`"b FAIL`">FAIL</span>Must be fixed before migration <span class=`"b INFO`">INFO</span>Information <span class=`"b UNVERIFIED`">UNVERIFIED</span>Needs guest access <span class=`"b NA`">N/A</span>Not applicable</p></div>`n")
-    [void]$sb.Append("<div class=`"bar`"><b>Select VM:</b><select id=`"sel`" onchange=`"pick(this.value)`"><option value=`"all`">All VMs</option>")
-    $idx = 0; foreach ($r in $Results) { $idx++; [void]$sb.Append("<option value='vm$idx'>$(HE $r.VMName)</option>") }
-    [void]$sb.Append("</select>`n<button onclick=`"tog(true)`">Expand All</button><button onclick=`"tog(false)`">Collapse All</button><button onclick=`"evs(true)`">Show All Evidence</button><button onclick=`"evs(false)`">Hide Evidence</button></div>")
+    [void]$sb.Append("<div class='bar' id='bar' data-file='$(HE ([IO.Path]::GetFileNameWithoutExtension($Path)))'><details class='dd' id='ddvm'><summary>VMs</summary><div><input type='text' id='find' placeholder='Search VM' oninput='find(this.value)'><label class='all'><input type='checkbox' checked onchange=`"var c=this.checked;clr();mark('ddvm',function(x){return c&&x.parentNode.style.display!=='none';})`"> Select all</label>")
+    $idx = 0; foreach ($r in $Results) { $idx++; [void]$sb.Append("<label data-n='$(HE $r.VMName)'><input type='checkbox' checked data-v='vm$idx' data-n='$(HE $r.VMName)' data-o='$($r.Overall)' onchange='clr();apply()'> $(HE $r.VMName) $(Get-Badge $r.Overall)</label>") }
+    [void]$sb.Append("</div></details><details class='dd' id='ddst'><summary>Status</summary><div><label class='all'><input type='checkbox' checked onchange=`"var c=this.checked;mark('ddst',function(){return c;})`"> Select all</label>")
+    foreach ($x in 'PASS', 'WARNING', 'FAIL', 'INFO', 'UNVERIFIED', 'NA') { $t = $x; if ($x -eq 'NA') { $t = 'N/A' }; [void]$sb.Append("<label><input type='checkbox' checked data-v='$x' data-n='$t' onchange='apply()'> $(Get-Badge $x)</label>") }
+    [void]$sb.Append("</div></details><button onclick='reset()'>Reset</button><span class='sep'></span><button id='bvm' onclick=`"setView('vm')`">Per VM</button><button id='bcon' onclick=`"setView('con')`">Consolidated</button><span class='sep'></span><button onclick='tog(true)'>Expand All</button><button onclick='tog(false)'>Collapse All</button><button onclick='evs(true)'>Show All Evidence</button><button onclick='evs(false)'>Hide Evidence</button><button class='pdf' onclick='window.print()' title='Choose Save as PDF as the printer. Only the filtered VMs and checks are exported.'>Export PDF</button><span id='shown'></span></div>")
+    [void]$sb.Append("<div class='panel' id='empty' style='display:none'>No checks match the selected VMs and status.</div>")
+    [void]$sb.Append((New-ConsolidatedPanel $Results))
+    [void]$sb.Append("<div id='vms'>")
 
     $idx = 0
     foreach ($r in $Results) {
         $idx++
         $c = $r.Counts
-        [void]$sb.Append("<details class='vm' id='vm$idx' data-st='$($r.Overall)' open><summary><span class='vmn'>$(HE $r.VMName)</span> $(Get-Badge $r.Overall)<span class='mini'>PASS $($c[0]) &middot; WARNING $($c[1]) &middot; FAIL $($c[2]) &middot; UNVERIFIED $($c[3]) &middot; Guest access: $(HE $r.AccessText)$(if ($r.User) { " as '" + (HE $r.User) + "'" })</span></summary>")
+        [void]$sb.Append("<details class='vm blk' id='vm$idx' data-vm='vm$idx' open><summary><span class='vmn'>$(HE $r.VMName)</span> $(Get-Badge $r.Overall)<span class='mini'>PASS $($c[0]) &middot; WARNING $($c[1]) &middot; FAIL $($c[2]) &middot; UNVERIFIED $($c[3]) &middot; Guest access: $(HE $r.AccessText)$(if ($r.User) { " as '" + (HE $r.User) + "'" })</span></summary>")
         [void]$sb.Append("<div class='meta'><b>Hostname:</b> $(HE $r.Hostname) &nbsp; <b>IP:</b> $(HE $r.IP) &nbsp; <b>OS:</b> $(HE $r.OS) &nbsp; <b>Cluster:</b> $(HE $r.Cluster)$(if ($r.EvidenceDir) { " &nbsp; <b>Evidence file:</b> " + (HE ((Split-Path $EvidenceRoot -Leaf) + '\' + (Split-Path $r.EvidenceDir -Leaf) + '\precheck-evidence.txt')) })</div>")
         $okCls = ''; if ($r.Access -eq 'OK') { $okCls = ' ok' }
         [void]$sb.Append("<div class='diag$okCls'><h4>Guest Access Diagnostics</h4><ul>")
@@ -1918,23 +1988,25 @@ function evs(o){var e=document.querySelectorAll('details.ev');for(var i=0;i<e.le
             [void]$sb.Append('<i>Checks marked UNVERIFIED need guest access. Checks from vCenter / VMware Tools are still reported.</i>')
         }
         [void]$sb.Append("</div><table class='chk'><thead><tr><th style='width:55px'>Sr. No.</th><th style='width:250px'>Check Item</th><th style='width:105px'>Status</th><th>Details / Status</th></tr></thead><tbody>")
+        $grp = ''
         foreach ($ck in $r.Checks) {
+            if ($ck.Group -ne $grp) { $grp = $ck.Group; [void]$sb.Append("<tr class='grp'><td colspan='4'>$(HE $grp)</td></tr>") }
             $ev = ''
             if ($ck.Evidence -and $ck.Evidence.Trim()) { $ev = "<details class='ev'><summary>Evidence</summary><pre>$(HE $ck.Evidence.Trim())</pre></details>" }
-            [void]$sb.Append("<tr class='r-$($ck.Status)'><td class='c'>$($ck.No)</td><td>$(HE $ck.Item)</td><td>$(Get-Badge $ck.Status)</td><td class='det'>$(Format-Det $ck.Details)$ev</td></tr>")
+            [void]$sb.Append("<tr class='r-$($ck.Status)' data-s='$($ck.Status)'><td class='c'>$($ck.No)</td><td>$(HE $ck.Item)</td><td>$(Get-Badge $ck.Status)</td><td class='det'>$(Format-Det $ck.Details)$ev</td></tr>")
         }
         [void]$sb.Append("</tbody></table><div class='act'><h4>Action Items</h4><ul>")
         $acts = @($r.Checks | Where-Object { $_.Status -in 'FAIL', 'WARNING' })
         foreach ($ck in $acts) {
             $a = $ck.Action; if (-not $a) { $a = 'Review' }
-            [void]$sb.Append("<li>$(Get-Badge $ck.Status) #$($ck.No) $(HE $ck.Item) : $(HE $a)</li>")
+            [void]$sb.Append("<li data-s='$($ck.Status)'>$(Get-Badge $ck.Status) #$($ck.No) $(HE $ck.Item) : $(HE $a)</li>")
         }
         $un = @($r.Checks | Where-Object { $_.Status -eq 'UNVERIFIED' } | ForEach-Object { "#$($_.No)" })
-        if ($un.Count) { [void]$sb.Append("<li>$(Get-Badge 'UNVERIFIED') Checks $($un -join ', ') not collected : resolve guest access and re-run</li>") }
-        if (-not $acts.Count -and -not $un.Count) { [void]$sb.Append("<li>$(Get-Badge 'PASS') No action required - VM ready for migration</li>") }
+        if ($un.Count) { [void]$sb.Append("<li data-s='UNVERIFIED'>$(Get-Badge 'UNVERIFIED') Checks $($un -join ', ') not collected : resolve guest access and re-run</li>") }
+        if (-not $acts.Count -and -not $un.Count) { [void]$sb.Append("<li data-s='PASS'>$(Get-Badge 'PASS') No action required - VM ready for migration</li>") }
         [void]$sb.Append('</ul></div></details>')
     }
-    [void]$sb.Append("`n</div><div class=`"foot`">Generated by VMware-PreCheck-24Point $ToolVersion (Windows / Linux) &nbsp;|&nbsp; Jump host: $(HE $env:COMPUTERNAME) &nbsp;|&nbsp; Evidence folder: $(HE (Split-Path $EvidenceRoot -Leaf))</div></body></html>")
+    [void]$sb.Append("`n</div></div><div class=`"foot`">Generated by VMware-PreCheck-25Point $ToolVersion (Windows / Linux) &nbsp;|&nbsp; Jump host: $(HE $env:COMPUTERNAME) &nbsp;|&nbsp; Evidence folder: $(HE (Split-Path $EvidenceRoot -Leaf))</div></body></html>")
     [System.IO.File]::WriteAllText($Path, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
 }
 
@@ -2038,7 +2110,7 @@ $html = Join-Path $OutputFolder "PreCheck-Report-$Stamp.html"
 $csv = Join-Path $OutputFolder "PreCheck-Checks-$Stamp.csv"
 try {
     New-HtmlReport -Results $results -Path $html
-    $results | ForEach-Object { $r = $_; $r.Checks | ForEach-Object { [pscustomobject]@{ VMName = $r.VMName; Hostname = $r.Hostname; IP = $r.IP; GuestAccess = $r.AccessText; Overall = $r.Overall; No = $_.No; Check = $_.Item; Status = $_.Status; Details = ($_.Details -replace "`n", ' | ') } } } |
+    $results | ForEach-Object { $r = $_; $r.Checks | ForEach-Object { [pscustomobject]@{ VMName = $r.VMName; Hostname = $r.Hostname; IP = $r.IP; GuestAccess = $r.AccessText; Overall = $r.Overall; No = $_.No; Group = $_.Group; Check = $_.Item; Status = $_.Status; Details = ($_.Details -replace "`n", ' | ') } } } |
         Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8
     Write-Log "HTML report : $html" 'OK'
     Write-Log "CSV         : $csv" 'OK'
