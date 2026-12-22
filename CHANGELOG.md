@@ -2,6 +2,10 @@
 
 All notable changes to this toolkit. Newest first. Versions refer to the launcher (`INVOKE PRECHECK SCRIPT.ps1`).
 
+## [3.0.6] - first run with a new credential
+- The launcher stopped with "Cannot evaluate parameter 'LiteralPath'" right after a missing (or undecryptable) credential was
+  entered and saved, so the first run on a new machine, Windows user or `GuestCredProfile` ended before any check. Fixed.
+
 ## [3.0.5] - 25-point precheck on Linux VMs
 - Guest login: the 25-point precheck now uses the `GuestCredProfile` of each VM from `vm_list.csv`. Before, every Linux VM
   used the saved `linux_root` account, so VMs with their own account failed with a guest login error.

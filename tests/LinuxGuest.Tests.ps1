@@ -70,4 +70,16 @@ Describe 'Linux guest login' -Skip:(-not $IsLinux) {
         $r.Html | Should -Match 'rejected the user name/password'
         $r.Html | Should -Not -Match 'HOSTNAME\\user'
     }
+    It 'launcher asks for a missing GuestCredProfile once, saves it and finishes the precheck' {
+        $kit = Join-Path $TestDrive 'kit'; $null = New-Item -ItemType Directory -Path $kit
+        Get-ChildItem $repoRoot | Where-Object Name -NE 'tests' | Copy-Item -Destination $kit -Recurse
+        Copy-Item "$kit/cvtoolkit/config/settings.example.json" "$kit/cvtoolkit/config/settings.json"
+        "VMName,OS,GuestCredProfile,Enabled`nlinux01,Linux,Linux_local,Yes" | Set-Content "$kit/cvtoolkit/config/vm_list.csv"
+        $env:MOCK_GUEST_USER = 'appadmin'; $env:MOCK_ESXI = 'blocked'; $env:MOCK_LOG = "$kit/logins.txt"
+        $run = "function global:Get-Credential { param(`$Message) [pscredential]::new('appadmin', (ConvertTo-SecureString x -AsPlainText -Force)) }; `$env:LOCALAPPDATA = '$kit/state'; & '$kit/INVOKE PRECHECK SCRIPT.ps1' -Mode MigrationPrecheck -VCenter vc.example.local -SkipSSH -NoOpenReport; exit `$LASTEXITCODE"
+        $log = & (Get-Process -Id $PID).Path -NoProfile -Command $run 2>&1 | Out-String
+        $LASTEXITCODE | Should -Be 0 -Because $log
+        "$kit/cvtoolkit/creds/Linux_local.xml" | Should -Exist
+        (Import-Csv (Get-ChildItem $kit -Recurse -Filter 'PreCheck-Checks-*.csv').FullName)[0].GuestAccess | Should -Be 'OK (vCenter API)'
+    }
 }

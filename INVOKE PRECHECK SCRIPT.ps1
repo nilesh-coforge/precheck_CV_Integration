@@ -71,7 +71,8 @@ try { Get-ChildItem -LiteralPath $root -Recurse -Include *.ps1 -ErrorAction Sile
 function Log([string]$Text, [string]$Color = 'Gray') {
     $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $Text"
     Write-Host $line -ForegroundColor $Color
-    Add-Content -LiteralPath $log -Value $line
+    # $script: matters - Get-CVCredential calls this while its own $Log parameter is in scope
+    Add-Content -LiteralPath $script:log -Value $line
 }
 function Require-File([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "Required file missing: $Path" }
@@ -186,7 +187,7 @@ $script:TempToolkit = $null
 $exitCode = 0
 try {
     if ($runDirNote) { Log "WARNING: $runDirNote" 'Yellow' }
-    Log "Launcher v3.0.5 started by $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME - run folder $runDir"
+    Log "Launcher v3.0.6 started by $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME - run folder $runDir"
     foreach ($f in @($precheck, $lib, $settingsPath, $inventoryPath, (Join-Path $cvRoot 'Invoke-CVAgentDeploy.ps1'))) { Require-File $f }
     . $lib
     $settings = Read-CVSettings -Path $settingsPath
