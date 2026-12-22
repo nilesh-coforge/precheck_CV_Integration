@@ -6,7 +6,7 @@ PowerShell toolkit for VMware environments. From one Windows jump host it:
 - runs a **Commvault File System agent precheck, install and post-check** on Windows and Linux VMs, using only the
   vCenter guest-operations API (the jump host never connects to ESXi).
 
-Current version: **3.0.6** (see [CHANGELOG.md](CHANGELOG.md)).
+Current version: **3.0.7** (see [CHANGELOG.md](CHANGELOG.md)).
 
 ## Safety rules built in
 - Every mode that changes a VM lists the VMs and routes and waits until you type `EXECUTE`.

@@ -2,6 +2,13 @@
 
 All notable changes to this toolkit. Newest first. Versions refer to the launcher (`INVOKE PRECHECK SCRIPT.ps1`).
 
+## [3.0.7] - report changes
+- Point 3 (access privileges) is PASS when the guest login works and every other check could be run. The privilege level is still
+  shown as a note. It stays WARNING/FAIL when a check could not be collected.
+- Point 8 (DNS): forward lookup by hostname and reverse lookup by IP. On Linux the real DNS servers are asked directly. Before,
+  Ubuntu answered from its own hosts file (127.0.1.1), which gave a false mismatch warning and could hide missing DNS records.
+- Point 15 is now called "Disk Details".
+
 ## [3.0.6] - first run with a new credential
 - The launcher stopped with "Cannot evaluate parameter 'LiteralPath'" right after a missing (or undecryptable) credential was
   entered and saved, so the first run on a new machine, Windows user or `GuestCredProfile` ended before any check. Fixed.

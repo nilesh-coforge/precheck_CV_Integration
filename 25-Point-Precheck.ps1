@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    VMware Migration Pre-Check (25-point) for Windows & Linux VMs.   v4.7
+    VMware Migration Pre-Check (25-point) for Windows & Linux VMs.   v4.8
     Connects to vCenter, logs in to each guest (VMware Tools -> WinRM / SSH fallback),
     and produces one HTML report (VM dropdown, clickable PASS/WARNING/FAIL cards with
     consolidated view, evidence per check).
@@ -12,6 +12,11 @@
     VMware Tools method: the guest script is COPIED into the VM as a file (Copy-VMGuestFile),
     executed with 'powershell -ExecutionPolicy Bypass -File' (or 'bash file'), the output is written
     to a file inside the guest and copied back. Needs NO WinRM / SSH ports.
+
+    v4.8 changes (report)
+      - #3 is PASS when the guest login works and every other check could be run.
+      - #8 forward = hostname to IP, reverse = IP to hostname, asked at the real DNS servers (not /etc/hosts).
+      - #15 renamed to 'Disk Details'.
 
     v4.7 changes (Linux guest login)
       - The VM list column GuestCredProfile is honoured: each VM logs in with its own saved credential.
@@ -94,7 +99,7 @@ param(
 )
 
 $ErrorActionPreference = 'Continue'
-$ToolVersion = 'v4.7'
+$ToolVersion = 'v4.8'
 $CB0 = [string][char]0x2610
 $CB1 = [string][char]0x2611
 function CB([bool]$b) { if ($b) { $CB1 } else { $CB0 } }
@@ -254,11 +259,15 @@ S 'DNS'
 $fw='FAIL'; $fwv=''; $rv='FAIL'; $rvv=''
 $n1=(nslookup $fqdn 2>&1) | Out-String
 Write-Output ('> nslookup '+$fqdn); Write-Output $n1
-if($n1 -match '(?s)Name:\s+\S+.*?Address(?:es)?:\s+([\d\.]+)'){ $fw='OK'; $fwv=$matches[1] }
+# only the answer part (after Name:); with several A records the one of this VM counts
+if($n1 -match '(?s)(?:Name|Nombre):\s+\S+(.*)'){
+  $fa=@([regex]::Matches($matches[1],'(?<![\w:.])\d{1,3}(?:\.\d{1,3}){3}(?![\w:.])') | ForEach-Object { $_.Value })
+  if($fa.Count){ $fw='OK'; $fwv=$fa[0]; if($fa -contains $pip){ $fwv=$pip } }
+}
 if($pip){
   $n2=(nslookup $pip 2>&1) | Out-String
   Write-Output ('> nslookup '+$pip); Write-Output $n2
-  if($n2 -match 'Name:\s+(\S+)'){ $rv='OK'; $rvv=$matches[1] }
+  if($n2 -match '(?:Name|Nombre):\s+(\S+)'){ $rv='OK'; $rvv=$matches[1] }
 }
 KV 'DNS_FQDN' $fqdn
 KV 'DNS_FWD' $fw
@@ -479,24 +488,54 @@ if [ -n "$GW" ]; then
 else KV GW_PING NOGW; echo "No default gateway configured"; fi
 
 S DNS
-fwd=''; rev=''
-if command -v dig >/dev/null 2>&1; then
-  echo "> dig +short $FQDN A"; fwd=$(dig +short "$FQDN" A 2>/dev/null | grep -E '^[0-9.]+$' | head -1); echo "${fwd:-<no answer>}"
-  echo "> dig +short -x $PIP"; rev=$(dig +short -x "$PIP" 2>/dev/null | head -1); echo "${rev:-<no answer>}"
-elif command -v nslookup >/dev/null 2>&1; then
-  echo "> nslookup $FQDN"; o=$(nslookup "$FQDN" 2>&1); echo "$o"
-  fwd=$(echo "$o" | awk '/^Name:/{f=1;next} f&&/^Address/{print $2; exit}')
-  echo "> nslookup $PIP"; o=$(nslookup "$PIP" 2>&1); echo "$o"
-  rev=$(echo "$o" | awk -F'name = ' '/name = /{print $2; exit}')
-elif command -v host >/dev/null 2>&1; then
-  echo "> host $FQDN"; o=$(host "$FQDN" 2>&1); echo "$o"; fwd=$(echo "$o" | awk '/has address/{print $4; exit}')
-  echo "> host $PIP"; o=$(host "$PIP" 2>&1); echo "$o"; rev=$(echo "$o" | awk '/pointer/{print $5; exit}')
+# Forward = hostname -> IP, reverse = IP -> hostname. The real DNS servers are asked directly: the systemd-resolved
+# stub (127.0.0.53) also answers from /etc/hosts, e.g. 127.0.1.1 for the own hostname on Ubuntu.
+HN=$(hostname -s 2>/dev/null || hostname)
+DNSV=$(awk '/^nameserver/{print $2}' /etc/resolv.conf 2>/dev/null)
+case " $(echo $DNSV) " in *" 127.0.0.53 "*)
+  up=$(awk '/^nameserver/{print $2}' /run/systemd/resolve/resolv.conf 2>/dev/null); [ -n "$up" ] && DNSV=$up;;
+esac
+NAMES=$FQDN; [ "$HN" != "$FQDN" ] && NAMES="$FQDN $HN"
+TOOL=''; for t in dig nslookup host; do command -v $t >/dev/null 2>&1 && { TOOL=$t; break; }; done
+q_fwd() { case $TOOL in
+  dig) dig +short +search +time=2 +tries=1 "@$2" "$1" A 2>/dev/null | grep -E '^[0-9.]+$';;
+  nslookup) nslookup -timeout=2 -retry=1 "$1" "$2" 2>/dev/null | awk '/^Name:/{f=1;next} f&&/^Address/{print $2}' | grep -E '^[0-9.]+$';;
+  host) host -W 2 -t A "$1" "$2" 2>/dev/null | awk '/has address/{print $4}';;
+esac; }
+q_rev() { case $TOOL in
+  dig) dig +short +time=2 +tries=1 -x "$1" "@$2" 2>/dev/null | grep -v '^;';;
+  nslookup) nslookup -timeout=2 -retry=1 "$1" "$2" 2>/dev/null | awk -F'name = ' '/name = /{print $2}';;
+  host) host -W 2 "$1" "$2" 2>/dev/null | awk '/pointer/{print $5}';;
+esac | head -1 | sed 's/\.$//'; }
+fwd=''; rev=''; src=''; used=$FQDN
+if [ -n "$TOOL" ] && [ -n "$DNSV" ]; then
+  for sv in $(echo "$DNSV" | head -3); do
+    if [ -z "$fwd" ]; then for nm in $NAMES; do
+      a=$(q_fwd "$nm" "$sv"); echo "> $TOOL $nm (DNS server $sv)"; echo "${a:-<no answer>}"
+      [ -n "$a" ] || continue
+      # several A records: the one of this VM counts
+      fwd=$(echo "$a" | grep -Fx -- "$PIP" | head -1); [ -n "$fwd" ] || fwd=$(echo "$a" | head -1)
+      used=$nm; break
+    done; fi
+    if [ -z "$rev" ] && [ -n "$PIP" ]; then rev=$(q_rev "$PIP" "$sv"); echo "> $TOOL $PIP (DNS server $sv)"; echo "${rev:-<no answer>}"; fi
+    src="${src:+$src, }$sv"
+    [ -n "$fwd" ] && [ -n "$rev" ] && break
+  done
+  src="DNS server $src"
+  [ -z "$fwd" ] && KV DNS_LOCAL "$(getent ahostsv4 "$HN" 2>/dev/null | awk 'NR==1{print $1}')"
 else
-  echo "> getent (dig/nslookup/host not installed - result may come from /etc/hosts)"
-  fwd=$(getent ahostsv4 "$FQDN" 2>/dev/null | awk 'NR==1{print $1}'); echo "fwd: $fwd"
-  rev=$(getent hosts "$PIP" 2>/dev/null | awk 'NR==1{print $2}'); echo "rev: $rev"
+  echo "> getent (no dig/nslookup/host or no DNS server configured - result may come from /etc/hosts)"
+  src='system resolver, may be /etc/hosts - dig/nslookup/host or DNS server missing'
+  for nm in $NAMES; do
+    a=$(getent ahostsv4 "$nm" 2>/dev/null | awk '$1!~/^127\./{print $1}' | sort -u); [ -n "$a" ] || continue
+    fwd=$(echo "$a" | grep -Fx -- "$PIP" | head -1); [ -n "$fwd" ] || fwd=$(echo "$a" | head -1)
+    used=$nm; break
+  done
+  [ -n "$PIP" ] && rev=$(getent hosts "$PIP" 2>/dev/null | awk 'NR==1{print $2}')
+  echo "fwd: $fwd"; echo "rev: $rev"
 fi
-KV DNS_FQDN "$FQDN"
+KV DNS_SOURCE "$src"
+KV DNS_FQDN "$used"
 if [ -n "$fwd" ]; then KV DNS_FWD OK; else KV DNS_FWD FAIL; fi
 KV DNS_FWD_IP "$fwd"
 if [ -n "$rev" ]; then KV DNS_REV OK; else KV DNS_REV FAIL; fi
@@ -1291,8 +1330,9 @@ function Get-VMPreCheck {
         } else {
             if ($GK['ROOT'] -eq 'Yes') { $st = 'PASS'; $msg = 'Logged in as root' }
             elseif ($GK['SUDO'] -eq 'Yes') { $st = 'PASS'; $msg = 'Non-root user with passwordless sudo' }
-            else { $st = 'WARNING'; $msg = 'Non-root user without passwordless sudo - privileged checks limited' }
+            else { $st = 'WARNING'; $msg = 'Non-root user without passwordless sudo - privileged details may be limited' }
         }
+        $c3Msg = $msg
         [void]$checks.Add((New-Check 3 'Access Privileges Check / Root User Credentials' $st @("$(CB ($st -eq 'PASS')) Verified", "Credential used : $gUser via $gMethod", $msg) (& $GEv 'IDENTITY') 'Use an account with local admin / root (sudo) rights'))
     } elseif ($access -eq 'SKIPPED') {
         [void]$checks.Add((New-Check 3 'Access Privileges Check / Root User Credentials' 'UNVERIFIED' @("$CB0 Verified", $accessText) '' 'Power on VM and re-run'))
@@ -1340,19 +1380,21 @@ function Get-VMPreCheck {
     $d = @(); $st = 'PASS'
     if ($GK['DNS_FWD']) {
         $fOk = ($GK['DNS_FWD'] -eq 'OK'); $rOk = ($GK['DNS_REV'] -eq 'OK')
-        $d += "$(CB $fOk) FW Lookup   $(CB $rOk) REV Lookup"
-        $d += "Forward : $($GK['DNS_FQDN']) -> $(if ($fOk) { $GK['DNS_FWD_IP'] } else { 'NOT resolved' })"
-        $d += "Reverse : $($GK['PRIMARY_IP']) -> $(if ($rOk) { $GK['DNS_REV_NAME'] } else { 'NO PTR record' })"
-        $d += '(source: lookup from guest OS against its configured DNS)'
+        $d += "$(CB $fOk) Forward Lookup (hostname to IP)   $(CB $rOk) Reverse Lookup (IP to hostname)"
+        $d += "Forward : hostname $($GK['DNS_FQDN']) -> $(if ($fOk) { $GK['DNS_FWD_IP'] } else { 'NOT found in DNS' })"
+        $d += "Reverse : IP $($GK['PRIMARY_IP']) -> $(if ($rOk) { $GK['DNS_REV_NAME'] } else { 'NO PTR record' })"
+        $d += "(source: lookup from guest OS$(if ($GK['DNS_SOURCE']) { ', ' + $GK['DNS_SOURCE'] } else { ' against its configured DNS' }))"
+        if (-not $fOk -and $GK['DNS_LOCAL']) { $d += "Note : the VM itself resolves its name to $($GK['DNS_LOCAL']) from its local hosts file, not from DNS" }
         if (-not $fOk -or -not $rOk) { $st = 'WARNING' }
-        elseif ($GK['PRIMARY_IP'] -and $GK['DNS_FWD_IP'] -and $GK['DNS_FWD_IP'] -ne $GK['PRIMARY_IP']) { $st = 'WARNING'; $d += "WARNING : A record ($($GK['DNS_FWD_IP'])) does not match VM IP ($($GK['PRIMARY_IP']))" }
+        elseif ($GK['PRIMARY_IP'] -and $GK['DNS_FWD_IP'] -and $GK['DNS_FWD_IP'] -ne $GK['PRIMARY_IP']) { $st = 'WARNING'; $d += "WARNING : hostname resolves to $($GK['DNS_FWD_IP']), but the VM IP is $($GK['PRIMARY_IP'])" }
+        if ($rOk -and (($GK['DNS_REV_NAME'] -split '\.')[0]) -ne (($GK['DNS_FQDN'] -split '\.')[0])) { $d += "Note : reverse lookup returns another name than the hostname ($($GK['DNS_FQDN']))" }
         $ev = & $GEv 'DNS'
     } else {
         $qn = $toolsHost; if (-not $qn) { $qn = $vm.Name }
         $fwdIp = Resolve-Fwd $qn; $revNm = Resolve-Rev $primaryIp
-        $d += "$(CB ([bool]$fwdIp)) FW Lookup   $(CB ([bool]$revNm)) REV Lookup"
-        $d += "Forward : $qn -> $(if ($fwdIp) { $fwdIp } else { 'NOT resolved' })"
-        $d += "Reverse : $primaryIp -> $(if ($revNm) { $revNm } else { 'NO PTR record' })"
+        $d += "$(CB ([bool]$fwdIp)) Forward Lookup (hostname to IP)   $(CB ([bool]$revNm)) Reverse Lookup (IP to hostname)"
+        $d += "Forward : hostname $qn -> $(if ($fwdIp) { $fwdIp } else { 'NOT resolved' })"
+        $d += "Reverse : IP $primaryIp -> $(if ($revNm) { $revNm } else { 'NO PTR record' })"
         $d += '(source: lookup from jump host - guest DNS not validated)'
         if (-not $fwdIp -or -not $revNm) { $st = 'WARNING' }
         $ev = "[Jump host $env:COMPUTERNAME] Resolve-DnsName $qn -Type A => $fwdIp`n[Jump host] Resolve-DnsName $primaryIp -Type PTR => $revNm"
@@ -1457,7 +1499,7 @@ function Get-VMPreCheck {
     $d += $warn
     [void]$checks.Add((New-Check 14 'VM Space & Configuration' $st $d ("[vCenter] NumCpu=$($vm.NumCpu) CoresPerSocket=$cps MemoryGB=$($vm.MemoryGB) HW=$($v.Config.Version) Firmware=$($v.Config.Firmware) SecureBoot=$sbt ToolsStatus=$ts`n" + (($dss | ForEach-Object { "[vCenter] Datastore $($_.Name) Capacity=$([math]::Round($_.CapacityGB,1))GB Free=$([math]::Round($_.FreeSpaceGB,1))GB" }) -join "`n")) 'Review VM configuration warnings (datastore free space, VMware Tools version, Guest OS type)'))
 
-    # 15 OS & disk details
+    # 15 Disk details
     $d = @('Filesystems / Utilization (source: VMware Tools) :'); $st = 'PASS'
     $tDisks = @($v.Guest.Disk)
     foreach ($gd in $tDisks) {
@@ -1481,7 +1523,7 @@ function Get-VMPreCheck {
         if ((ToInt $GK['DISK_OFFLINE']) -gt 0) { $st = 'FAIL'; $d += "FAIL : $($GK['DISK_OFFLINE']) disk(s) OFFLINE in guest" }
     } else { $d += 'Disk layout (partition style / filesystem type) : not collected - guest access failed' }
     $fsEv = ($tDisks | ForEach-Object { "[vCenter] Guest.Disk $($_.DiskPath) Capacity=$($_.Capacity) Free=$($_.FreeSpace)" }) -join "`n"
-    [void]$checks.Add((New-Check 15 'OS & Disk Details' $st $d ($fsEv + "`n" + (& $GEv 'DISK')) 'Free disk space / bring disks online'))
+    [void]$checks.Add((New-Check 15 'Disk Details' $st $d ($fsEv + "`n" + (& $GEv 'DISK')) 'Free disk space / bring disks online'))
 
     # 16 Disk mode
     $d = @(); $st = 'PASS'; $dEv = @()
@@ -1713,6 +1755,13 @@ function Get-VMPreCheck {
         $d += "Last boot : $($GK['LAST_BOOT']) | Uptime : $($GK['UPTIME_DAYS']) days"
         [void]$checks.Add((New-Check 25 'Pending Reboot' $st $d (& $GEv 'REBOOT') 'Reboot the VM before migration (after change approval)'))
     } else { [void]$checks.Add((New-Check 25 'Pending Reboot' 'UNVERIFIED' @($NG))) }
+
+    # 3 again: the login is good enough when it could run every other check. The privilege level stays visible as a note.
+    $c3 = $checks | Where-Object { $_.No -eq 3 } | Select-Object -First 1
+    if ($access -eq 'OK' -and $c3.Status -ne 'PASS' -and $GSEC.ContainsKey('REBOOT') -and -not @($checks | Where-Object { $_.Status -eq 'UNVERIFIED' }).Count) {
+        $c3.Status = 'PASS'
+        $c3.Details = @("$CB1 Verified", "Credential used : $gUser via $gMethod", 'Guest login works and all other checks could be run', "Note : $c3Msg") -join "`n"
+    }
 
     # ---------------- Evidence files ----------------
     $evTxt = New-Object System.Text.StringBuilder

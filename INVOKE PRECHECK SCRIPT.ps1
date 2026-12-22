@@ -187,7 +187,7 @@ $script:TempToolkit = $null
 $exitCode = 0
 try {
     if ($runDirNote) { Log "WARNING: $runDirNote" 'Yellow' }
-    Log "Launcher v3.0.6 started by $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME - run folder $runDir"
+    Log "Launcher v3.0.7 started by $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME - run folder $runDir"
     foreach ($f in @($precheck, $lib, $settingsPath, $inventoryPath, (Join-Path $cvRoot 'Invoke-CVAgentDeploy.ps1'))) { Require-File $f }
     . $lib
     $settings = Read-CVSettings -Path $settingsPath

@@ -70,6 +70,41 @@ Describe 'Linux guest login' -Skip:(-not $IsLinux) {
         $r.Html | Should -Match 'rejected the user name/password'
         $r.Html | Should -Not -Match 'HOSTNAME\\user'
     }
+    Context 'report points' {
+        BeforeAll {
+            $script:oldPath = $env:PATH
+            function Set-GuestCommand([hashtable]$Commands) {
+                # commands in this folder win over the real ones inside the simulated guest
+                $bin = Join-Path $TestDrive ([guid]::NewGuid().ToString('N')); $null = New-Item -ItemType Directory -Path $bin
+                foreach ($n in $Commands.Keys) { "#!/bin/sh`n$($Commands[$n])" | Set-Content "$bin/$n"; & chmod +x "$bin/$n" }
+                $env:PATH = $bin + ':' + $script:oldPath
+            }
+        }
+        AfterEach { $env:PATH = $script:oldPath }
+
+        It 'point 3 is PASS for a non-root login that could run every other check' {
+            Set-GuestCommand @{ id = 'echo 1000'; sudo = 'exit 1'; systemctl = 'exit 0' }
+            $c = (Invoke-Precheck -GuestUser 'root').Checks | Where-Object No -EQ 3
+            $c.Status | Should -Be 'PASS'
+            $c.Details | Should -Match 'Note : Non-root user'
+        }
+        It 'point 3 stays WARNING when another check could not be collected' {
+            Set-GuestCommand @{ id = 'echo 1000'; sudo = 'exit 1'; systemctl = 'exit 0'; uname = 'exit 0' }
+            $c = (Invoke-Precheck -GuestUser 'root').Checks
+            ($c | Where-Object No -EQ 5).Status | Should -Be 'UNVERIFIED'
+            ($c | Where-Object No -EQ 3).Status | Should -Be 'WARNING'
+        }
+        It 'point 8 looks up the hostname and the IP in DNS' {
+            Set-GuestCommand @{ ip = 'case "$*" in *get*) echo "8.8.8.8 via 192.0.2.1 src 192.0.2.44";; esac'; dig = 'case "$*" in *-x*192.0.2.44*) echo linux01.example.local.;; *-x*) ;; *) echo 192.0.2.44;; esac' }
+            $c = (Invoke-Precheck -GuestUser 'root').Checks | Where-Object No -EQ 8
+            $c.Status | Should -Be 'PASS' -Because $c.Details
+            $c.Details | Should -Match 'Forward : hostname \S+ -> 192\.0\.2\.44'
+            $c.Details | Should -Match 'Reverse : IP 192\.0\.2\.44 -> linux01\.example\.local'
+        }
+        It 'point 15 is called Disk Details' {
+            ((Invoke-Precheck -GuestUser 'root').Checks | Where-Object No -EQ 15).Check | Should -BeExactly 'Disk Details'
+        }
+    }
     It 'launcher asks for a missing GuestCredProfile once, saves it and finishes the precheck' {
         $kit = Join-Path $TestDrive 'kit'; $null = New-Item -ItemType Directory -Path $kit
         Get-ChildItem $repoRoot | Where-Object Name -NE 'tests' | Copy-Item -Destination $kit -Recurse
