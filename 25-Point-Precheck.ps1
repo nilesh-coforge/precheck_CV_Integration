@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    VMware Migration Pre-Check (25-point) for Windows & Linux VMs.   v4.6
+    VMware Migration Pre-Check (25-point) for Windows & Linux VMs.   v4.7
     Connects to vCenter, logs in to each guest (VMware Tools -> WinRM / SSH fallback),
     and produces one HTML report (VM dropdown, clickable PASS/WARNING/FAIL cards with
     consolidated view, evidence per check).
@@ -8,10 +8,19 @@
 .DESCRIPTION
     Guest access order
       Windows : 1) VMware Tools  2) WinRM (5985/5986)
-      Linux   : 1) VMware Tools  2) SSH (Posh-SSH module, TCP 22)
+      Linux   : 1) VMware Tools  2) vCenter API only (no ESXi:443 needed)  3) SSH (Posh-SSH module, TCP 22)
     VMware Tools method: the guest script is COPIED into the VM as a file (Copy-VMGuestFile),
     executed with 'powershell -ExecutionPolicy Bypass -File' (or 'bash file'), the output is written
     to a file inside the guest and copied back. Needs NO WinRM / SSH ports.
+
+    v4.7 changes (Linux guest login)
+      - The VM list column GuestCredProfile is honoured: each VM logs in with its own saved credential.
+        Before, every Linux VM used 'linux_root' whatever the VM list said.
+      - Linux: when the jump host cannot reach the ESXi host (or the file copy fails), the checks run through
+        the vCenter API only, the same way the Commvault toolkit does. Before, all guest checks were lost.
+      - Linux: DOMAIN\user, HOST\user, .\user and user@domain are also tried as plain 'user'.
+      - A rejected password is reported as such, with Linux steps to fix it; -PromptOnLoginFailure asks once
+        for another account.
 
     v4.6 changes (production hardening)
       - READ-ONLY by default: nothing is changed on the VM except a temporary script/output file in the
@@ -80,11 +89,12 @@ param(
     [switch]   $WinRMUseSSL,
     [switch]   $AddTrustedHosts,      # changes the JUMP HOST WinRM TrustedHosts list (opt-in)
     [switch]   $UpdateHostsFile,      # changes the JUMP HOST hosts file (opt-in, needs admin)
+    [switch]   $PromptOnLoginFailure, # ask once per VM for another account when the guest rejects the login
     [switch]   $NoOpenReport
 )
 
 $ErrorActionPreference = 'Continue'
-$ToolVersion = 'v4.6'
+$ToolVersion = 'v4.7'
 $CB0 = [string][char]0x2610
 $CB1 = [string][char]0x2611
 function CB([bool]$b) { if ($b) { $CB1 } else { $CB0 } }
@@ -681,7 +691,18 @@ function ConvertFrom-GuestOutput([string]$Text) {
 # ----------------------------------------------------------------------------------------------
 # Credentials
 # ----------------------------------------------------------------------------------------------
-function Get-GuestCred([string]$OsType) {
+$script:ProfileCreds = @{}
+function Get-GuestCred([string]$OsType, [string]$ProfileName = '') {
+    # A profile named in the VM list (GuestCredProfile) wins over the common Windows / Linux login.
+    $common = 'linux_root'; if ($OsType -eq 'Windows') { $common = 'win_local' }
+    if ($ProfileName -and $ProfileName -ne $common) {
+        if (-not $script:ProfileCreds.ContainsKey($ProfileName)) {
+            $pc = Import-StoredCredential $ProfileName
+            if (-not $pc) { $pc = Get-Credential -Message "$OsType VM login  [profile: $ProfileName]" }
+            $script:ProfileCreds[$ProfileName] = $pc
+        }
+        return $script:ProfileCreds[$ProfileName]
+    }
     if ($OsType -eq 'Windows') {
         if (-not $script:WindowsCredential) { $script:WindowsCredential = Get-Credential -Message 'Windows VM login (local admin e.g. .\Administrator, or DOMAIN\user)' }
         return $script:WindowsCredential
@@ -698,6 +719,10 @@ function Get-CredVariants([pscredential]$Cred, [string]$Hostname, [string]$OsTyp
         $plain = $user
         if ($plain -like '.\*') { $plain = $plain.Substring(2); $names = @($plain) }
         if ($plain -notmatch '[\\@]' -and $Hostname) { $names += ("$Hostname\$plain") }
+    } else {
+        # Windows-style names: a Linux guest usually knows the account by its short name only.
+        $short = (($user -split '\\')[-1] -split '@')[0]
+        if ($user -match '^\.?\\') { $names = @($short) } elseif ($short) { $names += $short }
     }
     foreach ($n in $names) {
         if ($seen.ContainsKey($n.ToLower())) { continue }
@@ -803,11 +828,109 @@ function Invoke-ToolsGuestScript {
 }
 
 # ----------------------------------------------------------------------------------------------
-# Guest collection (VMware Tools -> WinRM / SSH)
+# Linux through the vCenter API only (no connection to the ESXi host). Same technique as the Commvault toolkit:
+#   upload   : base64 chunks appended to a file with StartProgramInGuest
+#   download : the output is gzipped and written as empty file NAMES (hex), read with ListFilesInGuest
+# ----------------------------------------------------------------------------------------------
+$LinuxApiRunner = @'
+#!/bin/sh
+cd "$(dirname "$0")" && mkdir out || exit 1
+bash ./precheck.sh > result.txt 2>&1 < /dev/null
+gzip -c result.txt > result.gz || cat result.txt > result.gz
+od -An -v -tx1 result.gz | tr -d ' \n' | fold -w 200 | {
+  i=100000
+  while read -r l || [ -n "$l" ]; do
+    [ -n "$l" ] && : > "out/${i}_$l"
+    i=$((i+1))
+  done
+}
+'@
+function Invoke-VcApiGuestScript {
+    param($VM, [string]$ScriptText, [pscredential]$Cred)
+    $si   = Get-View ServiceInstance -Server $script:VC -ErrorAction Stop
+    $gom  = Get-View $si.Content.GuestOperationsManager -Server $script:VC -ErrorAction Stop
+    $proc = Get-View $gom.ProcessManager -Server $script:VC -ErrorAction Stop
+    $file = Get-View $gom.FileManager -Server $script:VC -ErrorAction Stop
+    $mo   = $VM.ExtensionData.MoRef
+    $auth = New-Object VMware.Vim.NamePasswordAuthentication
+    $auth.Username = $Cred.UserName
+    $auth.Password = $Cred.GetNetworkCredential().Password
+    $auth.InteractiveSession = $false
+    $run = {
+        param([string]$Command, [int]$TimeoutSec)
+        $spec = New-Object VMware.Vim.GuestProgramSpec
+        $spec.ProgramPath = '/bin/sh'
+        $spec.Arguments = "-c `"$Command`""
+        $spec.WorkingDirectory = '/'
+        [long]$gpid = $proc.StartProgramInGuest($mo, $auth, $spec)
+        $deadline = (Get-Date).AddSeconds($TimeoutSec)
+        while ($true) {
+            $p = @($proc.ListProcessesInGuest($mo, $auth, [long[]]@($gpid))) | Select-Object -First 1
+            if ($p -and $p.EndTime) { return [int]$p.ExitCode }
+            if ((Get-Date) -gt $deadline) { throw "guest command did not finish within $TimeoutSec s" }
+            Start-Sleep -Seconds 1
+        }
+    }
+    $dir = "$($LinuxGuestTemp.TrimEnd('/'))/precheck_$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+    $made = $false; $stage = 'guest login'
+    try {
+        $ec = & $run "umask 077; mkdir '$dir'" 60
+        if ($ec -ne 0) { $stage = 'create temp folder'; throw "cannot create $dir (exit $ec)" }
+        $made = $true
+        $stage = 'copy script to guest'
+        $utf8 = New-Object Text.UTF8Encoding($false)
+        foreach ($f in @(@('precheck.sh', $ScriptText), @('run.sh', $LinuxApiRunner))) {
+            $b64 = [Convert]::ToBase64String($utf8.GetBytes(($f[1] -replace "`r", '') + "`n"))
+            for ($i = 0; $i -lt $b64.Length; $i += 7000) {
+                $chunk = $b64.Substring($i, [Math]::Min(7000, $b64.Length - $i))
+                $ec = & $run "printf %s $chunk >> '$dir/$($f[0]).b64'" 60
+                if ($ec -ne 0) { throw "write to $dir failed (exit $ec)" }
+            }
+            $ec = & $run "base64 -d '$dir/$($f[0]).b64' > '$dir/$($f[0])'" 60
+            if ($ec -ne 0) { throw "decode of $($f[0]) failed (exit $ec)" }
+        }
+        $stage = 'run script in guest'
+        $ec = & $run "sh '$dir/run.sh'" $GuestTimeoutSec
+        if ($ec -ne 0) { throw "script runner failed (exit $ec)" }
+        $stage = 'copy output from guest'
+        $names = New-Object System.Collections.Generic.List[string]
+        $index = 0
+        while ($true) {
+            $r = $file.ListFilesInGuest($mo, $auth, "$dir/out", $index, 500, '.*')
+            $batch = @($r.Files | Where-Object { $_ })
+            foreach ($x in $batch) { $n = ([string]$x.Path -split '/')[-1]; if ($n -match '^\d{6}_[0-9a-f]+$') { $names.Add($n) } }
+            $index += $batch.Count
+            if (-not $batch.Count -or -not $r.Remaining) { break }
+        }
+        $names.Sort([StringComparer]::Ordinal)
+        $hex = ($names | ForEach-Object { $_.Substring(7) }) -join ''
+        $bytes = New-Object byte[] ([int]($hex.Length / 2))
+        for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($hex.Substring($i * 2, 2), 16) }
+        if ($bytes.Length -gt 2 -and $bytes[0] -eq 0x1f -and $bytes[1] -eq 0x8b) {
+            $ms = New-Object IO.MemoryStream(, $bytes)
+            $gz = New-Object IO.Compression.GZipStream($ms, [IO.Compression.CompressionMode]::Decompress)
+            $sr = New-Object IO.StreamReader($gz, $utf8)
+            try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+        }
+        return $utf8.GetString($bytes)
+    } catch {
+        throw "[$stage] $($_.Exception.Message)"
+    } finally {
+        if ($made) {
+            try { $null = $file.DeleteDirectoryInGuest($mo, $auth, $dir, $true) }
+            catch { Write-Log "  [$($VM.Name)] Could not remove temporary guest folder $dir - delete it manually" 'WARN' }
+        }
+    }
+}
+
+# ----------------------------------------------------------------------------------------------
+# Guest collection (VMware Tools -> WinRM / vCenter API, SSH)
 # ----------------------------------------------------------------------------------------------
 function Invoke-GuestCollection {
     param($VM, [string]$OsType, [string]$Hostname, [string]$Ip, [pscredential]$Cred, $Esxi)
-    $res = [pscustomobject]@{ Success = $false; Method = ''; User = ''; Output = ''; Diag = (New-Object System.Collections.ArrayList); Fix = (New-Object System.Collections.ArrayList) }
+    $res = [pscustomobject]@{ Success = $false; Method = ''; User = ''; Output = ''; Diag = (New-Object System.Collections.ArrayList); Fix = (New-Object System.Collections.ArrayList); LoginRejected = $false }
+    $rxRejected = 'Failed to authenticate|InvalidGuestLogin|supplied credentials|incorrect user ?name or password'
+    $rejected = @{}
     $variants = Get-CredVariants -Cred $Cred -Hostname $Hostname -OsType $OsType
     $scriptText = Get-GuestScript $OsType
 
@@ -835,14 +958,42 @@ function Invoke-GuestCollection {
                 [void]$res.Diag.Add("VMware Tools login as '$($c.UserName)' : FAILED - login OK but script returned no data (exit code $($t.ExitCode)). Guest output: $(Short ($t.Output + ' ' + $t.Direct) 300)")
             } catch {
                 $m = $_.Exception.Message
-                if ($m -match 'run script|copy output') { $loginOk = $true }
+                if ($m -match $rxRejected) { $rejected[$c.UserName] = 1; $res.LoginRejected = $true }
+                elseif ($m -match 'run script|copy output') { $loginOk = $true }
                 [void]$res.Diag.Add("VMware Tools login as '$($c.UserName)' : FAILED - $(Short $m) ($($Esxi.Name):443)")
             }
         }
-        if ($loginOk) {
+        if ($OsType -eq 'Linux') {
+            if ($loginOk) { [void]$res.Fix.Add("Guest login works but the script could not run/write. Check that '$LinuxGuestTemp' is writable and not full (else use -LinuxGuestTemp /var/tmp) and that bash is installed.") }
+        } elseif ($loginOk) {
             [void]$res.Fix.Add("Guest login works but script could not run/write. Check: account is local admin; '$WindowsGuestTemp' writable (else use -WindowsGuestTemp C:\Users\Public); powershell.exe not blocked by AppLocker/GPO; antivirus not blocking precheck_*.ps1.")
         } else {
             [void]$res.Fix.Add('Verify the guest username/password (local account: use HOSTNAME\user), account not locked/expired, and UAC/remote restrictions.')
+        }
+    }
+
+    # ---- 1b) Linux: vCenter API only. Not repeated for a login the guest has already rejected. ----
+    if ($OsType -eq 'Linux' -and $toolsRun -eq 'guestToolsRunning') {
+        foreach ($c in $variants) {
+            if ($rejected.ContainsKey($c.UserName)) { continue }
+            try {
+                Write-Log "  [$($VM.Name)] vCenter API guest login as '$($c.UserName)' (no ESXi connection) ..."
+                $out = Invoke-VcApiGuestScript -VM $VM -ScriptText $scriptText -Cred $c
+                if ($out -match '##KV:HOSTNAME=') {
+                    [void]$res.Diag.Add("vCenter API login as '$($c.UserName)' : SUCCESS (ESXi connection not needed)")
+                    $res.Success = $true; $res.Method = 'vCenter API'; $res.User = $c.UserName; $res.Output = $out; $res.LoginRejected = $false
+                    return $res
+                }
+                [void]$res.Diag.Add("vCenter API login as '$($c.UserName)' : FAILED - login OK but script returned no data. Guest output: $(Short $out 300)")
+            } catch {
+                $m = $_.Exception.Message
+                if ($m -match $rxRejected) { $res.LoginRejected = $true }
+                [void]$res.Diag.Add("vCenter API login as '$($c.UserName)' : FAILED - $(Short $m)")
+            }
+        }
+        if ($res.LoginRejected) {
+            [void]$res.Fix.Add("The Linux guest rejected the user name/password. Test it on the VM console with that account. If it is wrong or outdated, run the launcher again and choose credentials option 3 (replace the saved ones); for a VM with its own account set GuestCredProfile in vm_list.csv.")
+            [void]$res.Fix.Add("If the password is right, check on the VM: 'passwd -S USER' (locked, or key-only account with no password), 'chage -l USER' (expired), 'systemctl status vmtoolsd vgauthd' (must be running), and /var/log/secure or /var/log/auth.log for the vmtoolsd line.")
         }
     }
 
@@ -912,6 +1063,7 @@ function Invoke-GuestCollection {
             $out = (@($r.Output) -join "`n")
             if ($out -match '##KV:HOSTNAME=') {
                 [void]$res.Diag.Add("SSH as '$($c.UserName)' @ $Ip : SUCCESS")
+                $res.LoginRejected = $false
                 $res.Success = $true; $res.Method = 'SSH'; $res.User = $c.UserName; $res.Output = $out
                 return $res
             }
@@ -964,7 +1116,7 @@ function Get-CtlPrefix($Ctl) {
 #       PowerShell variable names are case-insensitive)
 # ----------------------------------------------------------------------------------------------
 function Get-VMPreCheck {
-    param([string]$Name, [string]$OsOverride, $Route)
+    param([string]$Name, [string]$OsOverride, $Route, [string]$CredProfile)
 
     $NG = 'Not collected - guest access failed (see Guest Access Diagnostics)'
     $vcNames = ($script:VCs | ForEach-Object { $_.Name }) -join ', '
@@ -1033,9 +1185,19 @@ function Get-VMPreCheck {
         $access = 'SKIPPED'; $accessText = 'SKIPPED (Powered Off)'
         $diag = @("VM is $($vm.PowerState) - guest checks skipped"); $fix = @('Power on the VM and re-run to complete guest checks.')
     } else {
-        $cred = Get-GuestCred $osType
+        $cred = Get-GuestCred $osType $CredProfile
         $hn = $toolsHost; if (-not $hn) { $hn = $vm.Name }; $hn = ($hn -split '\.')[0]
         $guest = Invoke-GuestCollection -VM $vm -OsType $osType -Hostname $hn -Ip $primaryIp -Cred $cred -Esxi $esxi
+        if (-not $guest.Success -and $guest.LoginRejected -and $PromptOnLoginFailure) {
+            Write-Log "  [$($vm.Name)] The guest rejected the login '$($cred.UserName)' - asking for another account (Cancel = skip)" 'WARN'
+            $retry = $null
+            try { $retry = Get-Credential -Message "'$($cred.UserName)' was rejected by $($vm.Name). Enter another $osType login for this VM (this run only), or Cancel to skip." } catch { $retry = $null }
+            if ($retry -and $retry.UserName) {
+                $first = @($guest.Diag); $cred = $retry
+                $guest = Invoke-GuestCollection -VM $vm -OsType $osType -Hostname $hn -Ip $primaryIp -Cred $cred -Esxi $esxi
+                $guest.Diag.InsertRange(0, $first)
+            }
+        }
         $diag = @($guest.Diag); $fix = @($guest.Fix)
         if ($guest.Success) {
             $g = ConvertFrom-GuestOutput $guest.Output
@@ -1120,7 +1282,7 @@ function Get-VMPreCheck {
     [void]$checks.Add((New-Check 2 'vCenter Name / Cluster Name / Folder Name' $st $d ("[vCenter] Server=$($script:VC.Name) Version=$($script:VC.Version) Build=$($script:VC.Build)`n[vCenter] Get-Datacenter -VM => $($dc.Name)`n[vCenter] Get-Cluster -VM => $(if ($cluster) { "$($cluster.Name) HAEnabled=$($cluster.HAEnabled) DrsEnabled=$($cluster.DrsEnabled) DrsAutomationLevel=$($cluster.DrsAutomationLevel)" } else { 'none' })`n[vCenter] VM.Folder => $($vm.Folder.Name) ; Path => $folderPath`n[vCenter] ResourcePool => $($rp.Name)") 'Confirm source host placement (standalone host)'))
 
     # 3 Access privileges
-    $credUser = ''; if ($guest) { $credUser = (Get-GuestCred $osType).UserName }
+    $credUser = ''; if ($guest) { $credUser = $cred.UserName }
     if ($access -eq 'OK') {
         if ($osType -eq 'Windows') {
             if ($GK['ELEVATED'] -eq 'True') { $st = 'PASS'; $msg = 'Administrator rights confirmed (elevated token)' }
@@ -1763,7 +1925,7 @@ if ($VMListFile) {
             if ("$($row.RouteNetwork)".Trim() -and "$($row.RouteGateway)".Trim() -and "$($row.RouteGateway)" -notlike 'CHANGE_ME*') {
                 $rt = [pscustomobject]@{ Network = "$($row.RouteNetwork)".Trim(); Mask = "$($row.RouteMask)".Trim(); Gateway = "$($row.RouteGateway)".Trim() }
             }
-            if ($nm -and $nm.Trim()) { [void]$vmInput.Add([pscustomobject]@{ Name = $nm.Trim(); OSType = $ost; Route = $rt }) }
+            if ($nm -and $nm.Trim()) { [void]$vmInput.Add([pscustomobject]@{ Name = $nm.Trim(); OSType = $ost; Route = $rt; CredProfile = "$($row.GuestCredProfile)".Trim() }) }
         }
     } else {
         foreach ($l in (Get-Content -LiteralPath $VMListFile)) { if ($l.Trim() -and $l -notmatch '^\s*#') { [void]$vmInput.Add([pscustomobject]@{ Name = $l.Trim(); OSType = ''; Route = $null }) } }
@@ -1808,7 +1970,7 @@ foreach ($item in $vmInput) {
     $os = $null
     if ($item.OSType -match '^(?i)win') { $os = 'Windows' } elseif ($item.OSType -match '^(?i)(lin|rhel|cent|ubu|sles|suse|ora)') { $os = 'Linux' }
     try {
-        $res = Get-VMPreCheck -Name $item.Name -OsOverride $os -Route $item.Route
+        $res = Get-VMPreCheck -Name $item.Name -OsOverride $os -Route $item.Route -CredProfile $item.CredProfile
         [void]$results.Add($res)
         Write-Log "  [$($item.Name)] Overall : $($res.Overall)" $(if ($res.Overall -eq 'PASS') { 'OK' } elseif ($res.Overall -eq 'FAIL') { 'ERR' } else { 'WARN' })
         foreach ($ck in @($res.Checks | Where-Object { $_.Status -in 'FAIL', 'WARNING', 'UNVERIFIED' })) {

@@ -51,3 +51,18 @@ jobs:
             if ($e) { $bad++; Write-Host "$($_.FullName): $($e[0].Message)" }
           }
           if ($bad) { throw "$bad file(s) do not parse in Windows PowerShell 5.1" }
+
+  linux-guest:
+    # Full precheck against a simulated Linux VM (PowerCLI is mocked, the runner is the guest).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Pester (simulated Linux VM)
+        shell: pwsh
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module Pester -MinimumVersion 5.5.0 -Scope CurrentUser -Force -SkipPublisherCheck
+          $c = New-PesterConfiguration
+          $c.Run.Path = './tests/LinuxGuest.Tests.ps1'; $c.Run.Exit = $true; $c.Output.Verbosity = 'Detailed'
+          Invoke-Pester -Configuration $c

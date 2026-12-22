@@ -186,7 +186,7 @@ $script:TempToolkit = $null
 $exitCode = 0
 try {
     if ($runDirNote) { Log "WARNING: $runDirNote" 'Yellow' }
-    Log "Launcher v3.0.4 started by $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME - run folder $runDir"
+    Log "Launcher v3.0.5 started by $env:USERDOMAIN\$env:USERNAME on $env:COMPUTERNAME - run folder $runDir"
     foreach ($f in @($precheck, $lib, $settingsPath, $inventoryPath, (Join-Path $cvRoot 'Invoke-CVAgentDeploy.ps1'))) { Require-File $f }
     . $lib
     $settings = Read-CVSettings -Path $settingsPath
@@ -258,12 +258,17 @@ try {
     Log "Mode=$Mode; vCenter=$($vcList -join ', '); VMs=$($inventory.Count): $($vmNames -join ', ')"
 
     # ------------------------------------------------------------------ install safety (before asking for anything else)
+    $noAnswerFile = @()
     if ($runInstall) {
         if (ConvertTo-CVBool $settings.ForceReinstall) { throw 'ForceReinstall=true in settings.json. Set it to false; the launcher never reinstalls over an existing agent.' }
         foreach ($os in $osList) {
             $af = [string]$settings.$os.AnswerFile
             if (-not [IO.Path]::IsPathRooted($af)) { $af = Join-Path $cvRoot $af }
-            if (-not (Test-Path -LiteralPath $af)) { throw "$os answer file not found: $af - $os installs would fail." }
+            if (-not (Test-Path -LiteralPath $af) -and $Mode -eq 'Execution') {
+                # the read-only checks must still run for these VMs; only the install is left out
+                $noAnswerFile += $os
+                Log "WARNING: $os answer file not found: $af - $os VMs are checked but Commvault is NOT installed on them." 'Yellow'
+            } elseif (-not (Test-Path -LiteralPath $af)) { throw "$os answer file not found: $af - $os installs would fail." }
         }
     }
 
@@ -331,7 +336,7 @@ try {
     $cvInventory = Join-Path $runDir "CV-Selected-VMs-$stamp.csv"
     $inventory | Export-Csv -LiteralPath $cvInventory -NoTypeInformation -Encoding UTF8
     $preInventory = Join-Path $runDir "Selected-VMs-$stamp.csv"
-    $inventory | Select-Object @{N = 'VMName'; E = { $_.VMName } }, @{N = 'OSType'; E = { $_.OS } }, RouteNetwork, RouteMask, RouteGateway |
+    $inventory | Select-Object @{N = 'VMName'; E = { $_.VMName } }, @{N = 'OSType'; E = { $_.OS } }, RouteNetwork, RouteMask, RouteGateway, GuestCredProfile |
         Export-Csv -LiteralPath $preInventory -NoTypeInformation -Encoding UTF8
 
     # ------------------------------------------------------------------ 1) 25-point migration precheck
@@ -339,7 +344,7 @@ try {
         $null = Run-Child '25-point migration precheck' $precheck @{
             VMListFile = $preInventory; OutputFolder = (Join-Path $runDir 'MigrationPrecheck'); Customer = $Customer
             MigrationType = $MigrationType; VCenter = $vcList; CredentialStore = $credDir
-            SkipWinRM = [bool]$SkipWinRM; SkipSSH = [bool]$SkipSSH; NoOpenReport = (-not $OpenReports)
+            SkipWinRM = [bool]$SkipWinRM; SkipSSH = [bool]$SkipSSH; PromptOnLoginFailure = $interactive; NoOpenReport = (-not $OpenReports)
         }
     }
 
@@ -374,6 +379,7 @@ try {
             if (-not $agent) { Log "  $($row.VMName): SKIPPED - Commvault state unknown, PreCheck did not reach the agent check ($((@($vmChecks | Where-Object { $_.Status -eq 'FAIL' }) | ForEach-Object { "$($_.Check): $($_.Detail)" }) -join '; '))" 'Yellow' }
             elseif ($agent.Status -ne 'PASS') { Log "  $($row.VMName): SKIPPED - Commvault already installed, nothing will be reinstalled/upgraded/changed ($($agent.Detail))" 'Yellow' }
             elseif ($blocking.Count) { $st.Action = 'Skipped (blocking check failed)'; Log "  $($row.VMName): SKIPPED - blocking check failed: $(($blocking | ForEach-Object { "$($_.Check): $($_.Detail)" }) -join '; ')" 'Yellow' }
+            elseif ($noAnswerFile -contains $row.OS) { $st.Action = "Skipped (no $($row.OS) answer file)"; Log "  $($row.VMName): SKIPPED - no $($row.OS) answer file, nothing installed" 'Yellow' }
             else { Log "  $($row.VMName): install candidate (Commvault absent, nothing blocking)" 'Green'; $installRows += $row; $st.Action = $(if ($runInstall) { 'Install candidate' } else { 'Would install' }) }
             if ($st.Commvault -eq 'Installed') { Log "  $($row.VMName): static route $($st.Route)$(if ($st.Route -like 'Missing*') { $(if ($runInstall) { ' - will be added (route only)' } else { ' - would be added by an install run (route only)' }) })" $(if ($st.Route -like 'Missing*') { 'Yellow' } else { 'Gray' }) }
         }

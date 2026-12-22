@@ -2,6 +2,17 @@
 
 All notable changes to this toolkit. Newest first. Versions refer to the launcher (`INVOKE PRECHECK SCRIPT.ps1`).
 
+## [3.0.5] - 25-point precheck on Linux VMs
+- Guest login: the 25-point precheck now uses the `GuestCredProfile` of each VM from `vm_list.csv`. Before, every Linux VM
+  used the saved `linux_root` account, so VMs with their own account failed with a guest login error.
+- Linux VMs are checked through the vCenter API only when the jump host cannot reach the ESXi host on 443 or the file copy
+  fails (same technique as the Commvault toolkit). Before, all guest checks were UNVERIFIED unless Posh-SSH was installed.
+- `DOMAIN\user`, `HOST\user`, `.\user` and `user@domain` are also tried as plain `user` on Linux.
+- A rejected password is not repeated through the vCenter API, and the report shows Linux steps to fix it.
+  In menu mode the precheck asks once per VM for another account.
+- Option 6 no longer stops when the Linux (or Windows) answer file is missing: those VMs are checked, only the install is skipped.
+- Tests: the whole precheck runs against a simulated Linux VM (`tests/LinuxGuest.Tests.ps1`, new Ubuntu CI job).
+
 ## [Unreleased] - repository preparation
 - First version kept in Git. Script behaviour is the same as v3.0.4.
 - Environment data removed from the code and docs: host names, domains, IP addresses, account names, customer and
